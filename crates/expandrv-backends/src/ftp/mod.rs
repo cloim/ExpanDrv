@@ -4,12 +4,16 @@
 //! 필요할 때 만들어 재사용합니다. 끊긴 연결은 버리고, 재사용한 연결이 끊겨 있었다면 새 연결로
 //! 한 번 더 시도합니다.
 
+mod certificate;
 mod listing;
+#[cfg(windows)]
+mod windows_trust;
 mod wire;
 
 use crate::proxy::Proxy;
 use async_trait::async_trait;
 use bytes::Bytes;
+use certificate::{Connector, Observations, Policy, take_failure};
 use expandrv_core::config::{FtpConfig, FtpTls, SecretResolver};
 use expandrv_core::{
     Backend, Capabilities, Entry, EntryKind, Error, RemotePath, Result, UploadHint, UploadSession,
@@ -21,9 +25,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
-use suppaftp::tokio_rustls::TlsConnector;
-use suppaftp::tokio_rustls::rustls::{self, ClientConfig};
+use suppaftp::tokio::AsyncRustlsFtpStream;
+use suppaftp::tokio_rustls::rustls::ClientConfig;
 use suppaftp::types::{FileType, Mode};
 use suppaftp::{FtpError, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -87,7 +90,8 @@ struct Params {
     host: String,
     port: u16,
     tls: FtpTls,
-    tls_config: Arc<ClientConfig>,
+    tls_config: Option<Arc<ClientConfig>>,
+    cert_policy: Option<Arc<Policy>>,
     username: String,
     charset: Charset,
     proxy: Option<Arc<Proxy>>,
@@ -95,6 +99,7 @@ struct Params {
 
 struct Conn {
     s: FtpStream,
+    observations: Observations,
     last_used: Instant,
     /// 작업은 성공했지만 제어 연결 상태를 장담할 수 없을 때 표시합니다.
     poisoned: bool,
@@ -167,7 +172,8 @@ impl FtpBackend {
         secrets: &dyn SecretResolver,
         proxy: Option<Arc<Proxy>>,
     ) -> Result<Self> {
-        Self::open_backend(cfg, secrets, configured_tls(cfg)?, proxy).await
+        let policy = Arc::new(Policy::new(cfg)?);
+        Self::open_backend(cfg, secrets, None, Some(policy), proxy).await
     }
 
     /// 인증서 고정 등 TLS 검증 방식을 직접 정해 연결합니다. 평문(`tls = "none"`)이면 무시합니다.
@@ -176,13 +182,14 @@ impl FtpBackend {
         secrets: &dyn SecretResolver,
         tls_config: Arc<ClientConfig>,
     ) -> Result<Self> {
-        Self::open_backend(cfg, secrets, tls_config, None).await
+        Self::open_backend(cfg, secrets, Some(tls_config), None, None).await
     }
 
     async fn open_backend(
         cfg: &FtpConfig,
         secrets: &dyn SecretResolver,
-        tls_config: Arc<ClientConfig>,
+        tls_config: Option<Arc<ClientConfig>>,
+        cert_policy: Option<Arc<Policy>>,
         proxy: Option<Arc<Proxy>>,
     ) -> Result<Self> {
         if proxy.is_some() && cfg.tls == FtpTls::Implicit {
@@ -200,15 +207,16 @@ impl FtpBackend {
             );
         }
         let params = Params {
-            host: cfg.host.clone(),
+            host: cfg.endpoint().host,
             port: cfg.port,
             tls: cfg.tls,
             tls_config,
+            cert_policy,
             username: cfg.username.clone(),
             charset,
             proxy,
         };
-        let (mut s, feats) = open(&params).await.map_err(Fail::into_error)?;
+        let (mut s, feats, observations) = open(&params).await.map_err(Fail::into_error)?;
         let root = resolve_root(&mut s, &cfg.root)
             .await
             .map_err(wire::ftp_error)?;
@@ -226,6 +234,7 @@ impl FtpBackend {
             root,
             idle: Arc::new(Mutex::new(vec![Conn {
                 s,
+                observations,
                 last_used: Instant::now(),
                 poisoned: false,
                 _live: LiveToken::new(&state),
@@ -372,6 +381,9 @@ impl FtpBackend {
             )
             .await
             .unwrap_or(Err(Fail::Timeout));
+            if let Some(error) = take_failure(&c.observations) {
+                return Err(error);
+            }
             match res {
                 Ok((b, Some(open))) => {
                     self.park(remote.to_owned(), offset + b.len() as u64, c, open);
@@ -420,9 +432,10 @@ impl FtpBackend {
         );
         tokio::spawn(async move {
             match open(&params).await {
-                Ok((s, _)) => {
+                Ok((s, _, observations)) => {
                     let c = Conn {
                         s,
+                        observations,
                         last_used: Instant::now(),
                         poisoned: false,
                         _live: LiveToken::new(&state),
@@ -450,9 +463,10 @@ impl FtpBackend {
                 }
             }
             match open(&self.params).await {
-                Ok((s, _)) => {
+                Ok((s, _, observations)) => {
                     let c = Conn {
                         s,
+                        observations,
                         last_used: Instant::now(),
                         poisoned: false,
                         _live: LiveToken::new(&self.state),
@@ -494,6 +508,9 @@ impl FtpBackend {
                 Ok(r) => r,
                 Err(_) => Err(Fail::Timeout),
             };
+            if let Some(error) = take_failure(&c.observations) {
+                return Err(error);
+            }
             match res {
                 Ok(v) => {
                     self.release(c);
@@ -628,48 +645,26 @@ fn transfer_budget(bytes: u64) -> Duration {
     OP_TIMEOUT + Duration::from_secs(bytes / MIN_RATE)
 }
 
-fn configured_tls(cfg: &FtpConfig) -> Result<Arc<ClientConfig>> {
-    if let Some(pin) = &cfg.pinned_cert_sha256 {
-        if cfg.tls == FtpTls::None {
-            return Err(Error::Config(
-                "인증서 지문을 사용하려면 TLS를 선택하세요".into(),
-            ));
-        }
-        return Ok(Arc::new(crate::tls::pinned_client_config(
-            crate::tls::parse_fingerprint(pin)?,
-        )?));
+async fn open(p: &Params) -> std::result::Result<(FtpStream, Feats, Observations), Fail> {
+    let observations = Observations::default();
+    let connector = Connector::new(
+        p.cert_policy.as_ref(),
+        p.tls_config.as_ref(),
+        observations.clone(),
+    )?;
+    let result = tokio::time::timeout(CONNECT_TIMEOUT, open_inner(p, connector)).await;
+    if let Some(error) = take_failure(&observations) {
+        return Err(error.into());
     }
-    default_tls_config()
-}
-
-fn default_tls_config() -> Result<Arc<ClientConfig>> {
-    use rustls_platform_verifier::BuilderVerifierExt;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .and_then(|b| b.with_platform_verifier())
-        .map_err(|e| Error::Config(format!("TLS 설정 실패: {e}")))?
-        .with_no_client_auth();
-    Ok(Arc::new(cfg))
-}
-
-/// 연결, TLS, 로그인, FEAT, 문자셋, 전송 형식과 수동 모드까지 설정한 새 제어 연결
-async fn open(p: &Params) -> std::result::Result<(FtpStream, Feats), Fail> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, open_inner(p)).await {
-        Ok(Ok(v)) => Ok(v),
+    match result {
+        Ok(Ok((stream, feats))) => Ok((stream, feats, observations)),
         Ok(Err(e)) => Err(Fail::Ftp(e)),
         Err(_) => Err(Fail::Timeout),
     }
 }
 
-async fn open_inner(p: &Params) -> suppaftp::FtpResult<(FtpStream, Feats)> {
+async fn open_inner(p: &Params, connector: Connector) -> suppaftp::FtpResult<(FtpStream, Feats)> {
     let addr = (p.host.as_str(), p.port);
-    // 데이터 연결은 같은 제어 연결의 TLS 세션을 재사용해야 하는 서버(vsftpd require_ssl_reuse 등)가 많고,
-    // 서버 프로세스마다 티켓 키가 달라 다른 연결의 세션은 거부되므로 연결마다 세션 캐시를 따로 둡니다.
-    let mut tls = (*p.tls_config).clone();
-    tls.resumption = rustls::client::Resumption::default();
-    let tls = Arc::new(tls);
-    let connector = || AsyncRustlsConnector::from(TlsConnector::from(Arc::clone(&tls)));
     let mut s = match (&p.proxy, p.tls) {
         (Some(proxy), _) => {
             let stream = proxy
@@ -692,13 +687,13 @@ async fn open_inner(p: &Params) -> suppaftp::FtpResult<(FtpStream, Feats)> {
                 })
         }
         (None, FtpTls::Implicit) => {
-            FtpStream::connect_secure_implicit(addr, connector(), &p.host).await?
+            FtpStream::connect_secure_implicit(addr, connector.clone(), &p.host).await?
         }
         (None, FtpTls::None | FtpTls::Explicit) => FtpStream::connect(addr).await?,
     };
     s.set_encoding(p.charset.clone()).await;
     if p.tls == FtpTls::Explicit {
-        s = s.into_secure(connector(), &p.host).await?;
+        s = s.into_secure(connector, &p.host).await?;
     }
     s.login(p.username.as_str(), PASS_PLACEHOLDER).await?;
     let feats = match s.feat().await {
@@ -1271,6 +1266,9 @@ impl Backend for FtpBackend {
                     }));
                 }
                 Ok(Err(e)) => {
+                    if let Some(error) = take_failure(&c.observations) {
+                        return Err(error);
+                    }
                     let f = Fail::Ftp(e);
                     if f.is_broken() {
                         drop(c);
