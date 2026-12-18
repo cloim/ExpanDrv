@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-agent"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-trait",
  "clap",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-autostart"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "expandrv-core",
  "windows 0.62.2",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-backends"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-gui"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "expandrv-autostart",
  "expandrv-backends",
@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-ipc"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-trait",
  "expandrv-core",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-log"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "regex",
  "tracing",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-secrets"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "expandrv-core",
  "ring",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-shell"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "expandrv-core",
  "tempfile",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-vfs"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "expandrv-winfsp"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "expandrv-backends",
  "expandrv-core",
