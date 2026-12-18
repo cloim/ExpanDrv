@@ -385,6 +385,7 @@ fn backend_config(id: &str, b: AddBackend, asks: &mut Vec<Ask>) -> Result<Backen
             root,
         } => BackendConfig::Ftp(FtpConfig {
             pinned_cert_sha256: pin_sha256,
+            trusted_cert: None,
             host,
             port,
             username: user,
@@ -697,7 +698,9 @@ fn list(cfg: &Config, pipe: &str) -> Result<()> {
                     format!("마운트됨({})", busy.join(", "))
                 }
             }
-            Some((DriveState::Failed(_), _, _)) => "실패".to_owned(),
+            Some((DriveState::Failed(_) | DriveState::CertificateFailed(_), _, _)) => {
+                "실패".to_owned()
+            }
             Some((DriveState::Unmounted, n, _)) if *n > 0 => format!("해제 중(업로드 {n})"),
             _ => "-".to_owned(),
         };
@@ -713,6 +716,9 @@ fn list(cfg: &Config, pipe: &str) -> Result<()> {
     for d in &cfg.drives {
         if let Some((DriveState::Failed(msg), _, _)) = states.get(&d.id) {
             println!("{}: {msg}", d.id);
+        }
+        if let Some((DriveState::CertificateFailed(error), _, _)) = states.get(&d.id) {
+            println!("  {error}");
         }
     }
     Ok(())
@@ -747,6 +753,10 @@ fn mount(cfg_path: &Path, pipe: &str, ids: &[String]) -> Result<()> {
             } => println!("{}: 이미 마운트되어 있습니다", d.id),
             Response::Error { message, .. } => {
                 eprintln!("{}: {message}", d.id);
+                failed += 1;
+            }
+            Response::FtpCertificateError(error) => {
+                eprintln!("{}: {error}", d.id);
                 failed += 1;
             }
             other => return Err(Error::Protocol(format!("예상하지 못한 응답: {other:?}"))),

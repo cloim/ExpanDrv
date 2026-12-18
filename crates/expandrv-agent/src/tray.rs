@@ -287,7 +287,12 @@ fn tooltip(status: &AgentStatus) -> String {
     let failed = status
         .drives
         .iter()
-        .filter(|d| matches!(d.state, DriveState::Failed(_)))
+        .filter(|d| {
+            matches!(
+                d.state,
+                DriveState::Failed(_) | DriveState::CertificateFailed(_)
+            )
+        })
         .count();
     let total: u64 = status.drives.iter().map(|d| d.pending_uploads).sum();
     let uploading: u64 = status.drives.iter().map(|d| d.uploading).sum();
@@ -794,6 +799,7 @@ unsafe fn run(
                                 DriveState::Mounted => "마운트 완료".to_owned(),
                                 DriveState::Unmounted if old.is_some() => "마운트 해제".to_owned(),
                                 DriveState::Failed(e) => format!("작업 실패: {e}"),
+                                DriveState::CertificateFailed(e) => format!("작업 실패: {e}"),
                                 _ => continue,
                             };
                             balloon(

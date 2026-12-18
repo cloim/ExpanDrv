@@ -4,8 +4,8 @@
 
 use crate::auto_lock::{self, Reason};
 use crate::{cache_dir, ipc_err, serial};
-use expandrv_core::config::{Config, DriveConfig, NotificationKind};
-use expandrv_core::{Error, Result};
+use expandrv_core::config::{BackendConfig, Config, DriveConfig, FtpTls, NotificationKind};
+use expandrv_core::{Error, RemotePath, Result};
 use expandrv_ipc::{
     AgentStatus, DriveState, DriveStatus, ErrorCode, Handler, IpcServer, Request, Response,
 };
@@ -34,7 +34,7 @@ struct Mounted {
 struct State {
     config: Config,
     mounted: HashMap<String, Mounted>,
-    failed: HashMap<String, String>,
+    failed: HashMap<String, DriveState>,
     /// 마운트나 해제가 진행 중인 드라이브. 해제 중이면 남은 업로드 수를 보이도록 VFS를 둡니다.
     busy: HashMap<String, Option<Vfs>>,
     shutting_down: bool,
@@ -62,12 +62,18 @@ pub struct Agent {
 }
 
 fn connect_and_mount(d: &DriveConfig, rt: &Handle) -> Result<(MountedDrive, Vfs)> {
+    let backend = rt.block_on(async {
+        let backend = expandrv_backends::connect(&d.backend, d.proxy.as_ref(), &Secrets).await?;
+        if matches!(&d.backend, BackendConfig::Ftp(ftp) if ftp.tls != FtpTls::None) {
+            // 마운트 전에 데이터 채널도 검증해 인증서 오류를 앱에서 복구할 수 있게 합니다.
+            tokio::time::timeout(Duration::from_secs(30), backend.list(&RemotePath::root()))
+                .await
+                .map_err(|_| Error::Timeout)??;
+        }
+        Ok::<_, Error>(backend)
+    })?;
     let backend = expandrv_vfs::throttle(
-        rt.block_on(expandrv_backends::connect(
-            &d.backend,
-            d.proxy.as_ref(),
-            &Secrets,
-        ))?,
+        backend,
         d.transfer.upload_kib_per_sec * 1024,
         d.transfer.download_kib_per_sec * 1024,
     );
@@ -242,8 +248,8 @@ impl Agent {
                     )
                 } else if let Some(Some(vfs)) = st.busy.get(&d.id) {
                     (d, DriveState::Unmounted, vfs.upload_counts(), 0)
-                } else if let Some(msg) = st.failed.get(&d.id) {
-                    (d, DriveState::Failed(msg.clone()), none, 0)
+                } else if let Some(failure) = st.failed.get(&d.id) {
+                    (d, failure.clone(), none, 0)
                 } else {
                     (d, DriveState::Unmounted, none, 0)
                 };
@@ -299,7 +305,15 @@ impl Agent {
             Err(e) => {
                 let msg = e.to_string();
                 tracing::warn!(id, "마운트 실패: {msg}");
-                st.failed.insert(id.to_owned(), msg.clone());
+                if let Error::FtpCertificate(details) = e {
+                    st.failed.insert(
+                        id.to_owned(),
+                        DriveState::CertificateFailed(details.clone()),
+                    );
+                    return Response::FtpCertificateError(details);
+                }
+                st.failed
+                    .insert(id.to_owned(), DriveState::Failed(msg.clone()));
                 Response::error(ErrorCode::MountFailed, msg)
             }
         }
@@ -387,7 +401,8 @@ impl Agent {
             Err(e) => {
                 let msg = e.to_string();
                 tracing::warn!(id, "해제 후 업로드 실패: {msg}");
-                st.failed.insert(id.to_owned(), msg.clone());
+                st.failed
+                    .insert(id.to_owned(), DriveState::Failed(msg.clone()));
                 Response::error(ErrorCode::UnmountFailed, msg)
             }
         }
