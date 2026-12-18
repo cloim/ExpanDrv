@@ -1,8 +1,9 @@
 //! 요청과 응답 형식. 호환되지 않게 바꾸면 [`PROTOCOL_VERSION`]을 올립니다.
 
+use expandrv_core::ftps::FtpCertificateError;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
@@ -37,6 +38,7 @@ pub enum Response {
     Status(AgentStatus),
     Ok,
     Error { code: ErrorCode, message: String },
+    FtpCertificateError(Box<FtpCertificateError>),
 }
 
 impl Response {
@@ -100,6 +102,7 @@ pub enum DriveState {
     Unmounted,
     /// 마지막 마운트 또는 해제 실패 사유
     Failed(String),
+    CertificateFailed(Box<FtpCertificateError>),
 }
 
 /// PIN은 IPC Debug 출력에서 가리고 소유권 해제 시 메모리를 지웁니다.

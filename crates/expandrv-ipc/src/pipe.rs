@@ -371,6 +371,9 @@ mod tests {
             .unwrap();
         // 종료 후 대기 중이던 연결은 닫힙니다.
         assert!(c1.call(&Request::Status).await.is_err());
+        // Windows는 마지막 클라이언트 핸들이 닫힐 때까지 파이프 이름을 유지할 수 있습니다.
+        drop(c1);
+        drop(c2);
         assert!(matches!(
             IpcClient::connect_to(&name, Duration::ZERO).await,
             Err(Error::NotRunning)

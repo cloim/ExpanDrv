@@ -89,7 +89,27 @@ mod tests {
                 label: "NAS".into(),
                 mount_point: "W:".into(),
                 backend: "webdav".into(),
-                state: DriveState::Failed("연결 실패".into()),
+                state: DriveState::CertificateFailed(Box::new(
+                    expandrv_core::ftps::FtpCertificateError {
+                        endpoint: expandrv_core::ftps::FtpEndpoint::new(
+                            "nas.example.com",
+                            21,
+                            expandrv_core::config::FtpTls::Explicit,
+                        ),
+                        stage: expandrv_core::ftps::FtpTlsStage::Control,
+                        issues: vec![expandrv_core::ftps::FtpCertificateIssue::Changed],
+                        certificate: Some(expandrv_core::ftps::FtpCertificate {
+                            sha256: "AB".repeat(32),
+                            subject: "CN=NAS".into(),
+                            issuer: "CN=Home CA".into(),
+                            not_before: "2025-01-01T00:00:00Z".into(),
+                            not_after: "2035-01-01T00:00:00Z".into(),
+                            san: vec!["nas.example.com".into()],
+                        }),
+                        previous_sha256: Some("CD".repeat(32)),
+                        observed_sha256: "AB".repeat(32),
+                    },
+                )),
                 pending_uploads: 3,
                 active_downloads: 0,
                 uploading: 1,
