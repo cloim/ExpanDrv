@@ -1614,6 +1614,7 @@ mod live {
     fn ftp() -> Option<BackendConfig> {
         Some(BackendConfig::Ftp(FtpConfig {
             pinned_cert_sha256: None,
+            trusted_cert: None,
             host: env("EXPANDRV_TEST_FTP_HOST")?,
             port: env("EXPANDRV_TEST_FTP_PORT")?.parse().ok()?,
             username: env("EXPANDRV_TEST_FTP_USER").unwrap_or_else(|| "u".into()),

@@ -33,6 +33,8 @@ pub enum Error {
     StorageFull,
     #[error("네트워크 오류: {0}")]
     Network(String),
+    #[error("{0}")]
+    FtpCertificate(Box<crate::ftps::FtpCertificateError>),
     #[error("프로토콜 오류: {0}")]
     Protocol(String),
     #[error("설정 오류: {0}")]
@@ -99,6 +101,7 @@ impl Error {
             Error::Cancelled => STATUS_CANCELLED,
             Error::StorageFull => STATUS_DISK_FULL,
             Error::Network(_) => STATUS_NETWORK_UNREACHABLE,
+            Error::FtpCertificate(_) => STATUS_ACCESS_DENIED,
             Error::Protocol(_) => STATUS_UNEXPECTED_NETWORK_ERROR,
             Error::Config(_) => STATUS_INVALID_PARAMETER,
             Error::Io(_) => STATUS_UNEXPECTED_IO_ERROR,

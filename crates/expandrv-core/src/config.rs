@@ -332,11 +332,25 @@ pub struct FtpConfig {
     /// 서버 관리자에게 확인한 리프 인증서 SHA-256 지문. 비우면 시스템 신뢰 저장소로 검증합니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_cert_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_cert: Option<crate::ftps::FtpTrustedCertificate>,
     /// 서버 파일 이름 문자셋(`utf-8`, `euc-kr` 등 WHATWG 레이블)
     #[serde(default = "default_encoding")]
     pub encoding: String,
     #[serde(default = "default_root")]
     pub root: String,
+}
+
+impl FtpConfig {
+    pub fn endpoint(&self) -> crate::ftps::FtpEndpoint {
+        crate::ftps::FtpEndpoint::new(&self.host, self.port, self.tls)
+    }
+
+    pub fn active_trusted_cert(&self) -> Option<&crate::ftps::FtpTrustedCertificate> {
+        self.trusted_cert
+            .as_ref()
+            .filter(|cert| self.tls != FtpTls::None && cert.endpoint == self.endpoint())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +504,15 @@ impl Config {
             if let Some(p) = &d.proxy {
                 p.parse()?;
             }
+            if let BackendConfig::Ftp(ftp) = &d.backend
+                && ftp.pinned_cert_sha256.is_some()
+                && ftp.trusted_cert.is_some()
+            {
+                return Err(Error::Config(format!(
+                    "{}: 수동 지문과 승인 인증서를 함께 설정할 수 없습니다",
+                    d.id
+                )));
+            }
         }
         let mut ids = std::collections::HashSet::new();
         let mut mounts = std::collections::HashSet::new();
@@ -576,6 +599,67 @@ pub fn default_config_path() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ftps_v4_pins_and_approvals_roundtrip_and_bind_to_endpoint() {
+        let pinned = "AB".repeat(32);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+version = 4
+[[drive]]
+id = "nas"
+label = "NAS"
+mount_point = "Z:"
+[drive.backend]
+type = "ftp"
+host = "NAS.EXAMPLE.COM."
+port = 21
+tls = "explicit"
+pinned_cert_sha256 = "{pinned}"
+"#
+            ),
+        )
+        .unwrap();
+        let mut config = Config::load(&path).unwrap();
+        let BackendConfig::Ftp(ftp) = &mut config.drives[0].backend else {
+            panic!()
+        };
+        assert_eq!(ftp.pinned_cert_sha256.as_deref(), Some(pinned.as_str()));
+        assert!(ftp.trusted_cert.is_none());
+        assert!(!toml::to_string(&config).unwrap().contains("trusted_cert"));
+
+        let BackendConfig::Ftp(ftp) = &mut config.drives[0].backend else {
+            panic!()
+        };
+        let endpoint = ftp.endpoint();
+        assert_eq!(endpoint.host, "nas.example.com");
+        ftp.trusted_cert = Some(crate::ftps::FtpTrustedCertificate {
+            sha256: pinned,
+            endpoint,
+        });
+        assert!(config.validate().is_err());
+        let BackendConfig::Ftp(ftp) = &mut config.drives[0].backend else {
+            panic!()
+        };
+        ftp.pinned_cert_sha256 = None;
+        assert!(ftp.active_trusted_cert().is_some());
+        for (port, tls) in [
+            (990, FtpTls::Explicit),
+            (21, FtpTls::Implicit),
+            (21, FtpTls::None),
+        ] {
+            let mut changed = ftp.clone();
+            changed.port = port;
+            changed.tls = tls;
+            assert!(changed.active_trusted_cert().is_none());
+        }
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+    }
+
     use super::*;
 
     const SAMPLE: &str = r#"

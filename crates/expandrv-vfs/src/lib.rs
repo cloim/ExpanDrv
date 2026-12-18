@@ -399,6 +399,7 @@ fn clone_error(e: &Error) -> Error {
         Error::StorageFull => Error::StorageFull,
         Error::Network(s) => Error::Network(s.clone()),
         Error::Protocol(s) => Error::Protocol(s.clone()),
+        Error::FtpCertificate(e) => Error::FtpCertificate(e.clone()),
         Error::Config(s) => Error::Config(s.clone()),
         Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
     }

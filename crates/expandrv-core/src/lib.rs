@@ -3,6 +3,7 @@
 mod backend;
 pub mod config;
 mod error;
+pub mod ftps;
 mod path;
 
 pub use backend::{
