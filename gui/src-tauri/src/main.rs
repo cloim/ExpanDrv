@@ -46,6 +46,7 @@ fn main() {
             paths,
             config_lock: Default::default(),
             google: Default::default(),
+            certificates: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             commands::agent_status,
@@ -56,6 +57,7 @@ fn main() {
             commands::add_drive,
             commands::update_drive,
             commands::update_connection,
+            commands::update_ftp_trust,
             commands::set_drive_secret,
             commands::delete_drive,
             commands::test_connection,

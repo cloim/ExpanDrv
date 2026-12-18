@@ -59,6 +59,7 @@ impl SecretStore for CredentialStore {
 }
 
 /// 설정에 참조로 넣고 저장소에 기록할 비밀 값
+#[derive(Clone)]
 pub struct PendingSecret {
     pub target: String,
     pub value: SecretString,
@@ -523,6 +524,7 @@ pub fn build_backend(
                 password: secret_ref(id, "password", password, pending)?,
                 tls,
                 pinned_cert_sha256,
+                trusted_cert: None,
                 encoding,
                 root: remote_root(&root)?,
             })
@@ -651,6 +653,15 @@ fn commit(
 
 pub fn add_drive(cfg_path: &Path, store: &dyn SecretStore, input: NewDrive) -> Result<String> {
     let (drive, pending) = build_drive(input)?;
+    store_new_drive(cfg_path, store, drive, &pending)
+}
+
+pub fn store_new_drive(
+    cfg_path: &Path,
+    store: &dyn SecretStore,
+    drive: DriveConfig,
+    pending: &[PendingSecret],
+) -> Result<String> {
     let mut cfg = Config::load(cfg_path)?;
     if cfg.drive(&drive.id).is_some() {
         return Err(bad(format!("드라이브 {}가 이미 있습니다", drive.id)));
@@ -658,7 +669,7 @@ pub fn add_drive(cfg_path: &Path, store: &dyn SecretStore, input: NewDrive) -> R
     let id = drive.id.clone();
     cfg.drives.push(drive);
     cfg.validate()?;
-    commit(&cfg, cfg_path, store, &pending)?;
+    commit(&cfg, cfg_path, store, pending)?;
     Ok(id)
 }
 
@@ -909,7 +920,9 @@ pub fn delete_drive(cfg_path: &Path, store: &dyn SecretStore, id: &str) -> Resul
 
 #[path = "connection.rs"]
 mod connection;
-pub use connection::{connection_fields, edited_backend, save_connection};
+pub use connection::{
+    connection_fields, edited_backend, is_ftp_trust_change, save_connection, save_ftp_trust,
+};
 
 // ---- 화면에 보낼 정보(비밀 값은 넣지 않음) ----
 
@@ -951,6 +964,7 @@ pub struct DriveDetail {
     pub backend: &'static str,
     pub connection: Vec<Field>,
     pub connection_edit: std::collections::BTreeMap<String, String>,
+    pub trusted_ftp_sha256: Option<String>,
     pub secrets: Vec<SecretInfo>,
     pub cache: CacheInput,
     pub transfer: TransferInput,
@@ -1139,6 +1153,12 @@ pub fn drive_detail(d: &DriveConfig, stored: &[String]) -> DriveDetail {
         backend: d.backend.kind(),
         connection,
         connection_edit: connection_fields(&d.backend),
+        trusted_ftp_sha256: match &d.backend {
+            BackendConfig::Ftp(config) => {
+                config.active_trusted_cert().map(|cert| cert.sha256.clone())
+            }
+            _ => None,
+        },
         secrets,
         cache: CacheInput {
             metadata_ttl_secs: d.cache.metadata_ttl_secs,

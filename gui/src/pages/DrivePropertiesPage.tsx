@@ -5,9 +5,10 @@ import { Modal } from '../components/Modal';
 import SelectControl from '../components/SelectControl';
 import { ConnectionEditor } from './ConnectionEditor';
 import { RecoveryPanel } from '../ui/RecoveryPanel';
+import { FtpCertificateModal } from '../ui/FtpCertificateModal';
 import { PERFORMANCE_PRESETS, performancePreset } from '../performance';
-import { api, BACKEND_LABEL, errorText, STATE_LABEL } from '../api';
-import type { CacheSettings, DriveDetail, SecretInfo, TransferSettings, WriteMode } from '../api';
+import { api, BACKEND_LABEL, errorText, ftpCertificateProblem, STATE_LABEL } from '../api';
+import type { CacheSettings, CertificateApproval, DriveDetail, FtpCertificateProblem, SecretInfo, TransferSettings, WriteMode } from '../api';
 import { PageFrame } from '../shell/AppShell';
 import { useStatus } from '../status';
 import { Field, IconButton, Led, Section, Skeleton, Switch } from '../ui/controls';
@@ -115,6 +116,7 @@ export function DrivePropertiesPage() {
   const [reauthing, setReauthing] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [connectionError, setConnectionError] = useState('');
+  const [certificateReview, setCertificateReview] = useState<{ problem: FtpCertificateProblem; mount: boolean } | null>(null);
   const [toggling, setToggling] = useState(false);
   const [secretFor, setSecretFor] = useState<SecretInfo | null>(null);
   const [secretValue, setSecretValue] = useState('');
@@ -210,6 +212,8 @@ export function DrivePropertiesPage() {
     try {
       toast.ok(await api.checkDrive(id));
     } catch (e) {
+      const problem = ftpCertificateProblem(e);
+      if (problem) setCertificateReview({ problem, mount: false });
       setConnectionError(errorText(e));
       toast.error(`연결 실패: ${errorText(e)}`);
     } finally {
@@ -229,6 +233,28 @@ export function DrivePropertiesPage() {
         toast.ok(`${id}를 마운트했습니다`);
       }
     } catch (e) {
+      const problem = ftpCertificateProblem(e);
+      if (problem) setCertificateReview({ problem, mount: true });
+      setConnectionError(errorText(e));
+      toast.error(errorText(e));
+    } finally {
+      setToggling(false);
+      void refresh();
+    }
+  };
+
+  const approveCertificate = async (approval: CertificateApproval, remount: boolean) => {
+    setToggling(true);
+    setConnectionError('');
+    try {
+      await api.updateFtpTrust(id, approval);
+      if (remount) await api.mount(id);
+      setCertificateReview(null);
+      toast.ok(remount ? '인증서를 저장하고 다시 마운트했습니다' : '확인한 인증서를 저장했습니다');
+      await load();
+    } catch (e) {
+      const problem = ftpCertificateProblem(e);
+      setCertificateReview(problem ? { problem, mount: remount } : null);
       setConnectionError(errorText(e));
       toast.error(errorText(e));
     } finally {
@@ -354,7 +380,9 @@ export function DrivePropertiesPage() {
         </div>
       ) : (
         <div className="rise mx-auto grid w-full max-w-[1100px] grid-cols-1 gap-4 p-5 lg:grid-cols-2">
-          {connectionError || (live?.state === 'failed' && live.message) ? <div className="lg:col-span-2"><RecoveryPanel message={connectionError || live?.message || ''} busy={checking || toggling} onAction={(action) => {
+          {live?.certificateError && !connectionError ? <button type="button" className="btn btn-ghost justify-self-start lg:col-span-2" onClick={() => {
+            if (live.certificateError) setCertificateReview({ problem: live.certificateError, mount: true });
+          }}>서버 인증서 확인</button> : connectionError || (live?.state === 'failed' && live.message) ? <div className="lg:col-span-2"><RecoveryPanel message={connectionError || live?.message || ''} busy={checking || toggling} onAction={(action) => {
             if (action === 'retry') { void check(); return; }
             if (action === 'credentials') { openCredentials(); return; }
             if (action === 'mountPoint') { document.querySelector<HTMLInputElement>('[data-mount-point]')?.focus(); return; }
@@ -634,6 +662,8 @@ export function DrivePropertiesPage() {
           </p>
         </form>
       </Modal>
+      {certificateReview ? <FtpCertificateModal problem={certificateReview.problem} busy={toggling}
+        onClose={() => setCertificateReview(null)} onApprove={(approval) => void approveCertificate(approval, certificateReview.mount)} /> : null}
     </PageFrame>
   );
 }

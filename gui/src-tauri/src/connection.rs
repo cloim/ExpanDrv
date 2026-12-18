@@ -191,6 +191,9 @@ pub fn edited_backend(
             if c.tls == FtpTls::None && c.pinned_cert_sha256.is_some() {
                 return Err(bad("인증서 지문을 사용하려면 TLS를 선택하세요"));
             }
+            if c.active_trusted_cert().is_none() || c.pinned_cert_sha256.is_some() {
+                c.trusted_cert = None;
+            }
         }
         BackendConfig::GoogleDrive(c) => {
             c.shared_drive_id = drive_item_id("공유 드라이브 ID", Some(v("sharedDriveId")))?;
@@ -255,9 +258,95 @@ pub fn save_connection(
     Ok(())
 }
 
+pub fn is_ftp_trust_change(current: &BackendConfig, updated: &BackendConfig) -> bool {
+    match (current, updated) {
+        (BackendConfig::Ftp(current), BackendConfig::Ftp(updated)) => {
+            let mut comparable = current.clone();
+            comparable.trusted_cert.clone_from(&updated.trusted_cert);
+            comparable
+                .pinned_cert_sha256
+                .clone_from(&updated.pinned_cert_sha256);
+            comparable == *updated
+        }
+        _ => false,
+    }
+}
+
+pub fn save_ftp_trust(
+    cfg_path: &Path,
+    expected: &Config,
+    id: &str,
+    backend: BackendConfig,
+) -> Result<()> {
+    let mut config = Config::load(cfg_path)?;
+    if &config != expected {
+        return Err(bad("설정이 바뀌었습니다. 새로 고친 뒤 다시 확인하세요"));
+    }
+    let drive = config
+        .drives
+        .iter_mut()
+        .find(|d| d.id == id)
+        .ok_or_else(|| bad("드라이브가 없습니다"))?;
+    if !is_ftp_trust_change(&drive.backend, &backend) {
+        return Err(bad("FTPS 연결 대상이 바뀌었습니다"));
+    }
+    if drive.backend == backend {
+        return Ok(());
+    }
+    drive.backend = backend;
+    config.save(cfg_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ftps_trust_update_preserves_pending_files_and_checks_config_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let cache = dir.path().join("cache/nas");
+        std::fs::create_dir_all(cache.join("staging")).unwrap();
+        let staged = cache.join("staging/pending");
+        std::fs::write(&staged, b"pending upload").unwrap();
+        std::fs::write(
+            &path,
+            r#"
+version = 4
+[[drive]]
+id = "nas"
+label = "NAS"
+mount_point = "W:"
+[drive.backend]
+type = "ftp"
+host = "nas.example.com"
+tls = "explicit"
+"#,
+        )
+        .unwrap();
+        let original = Config::load(&path).unwrap();
+        let mut updated = original.drives[0].backend.clone();
+        let BackendConfig::Ftp(ftp) = &mut updated else {
+            panic!()
+        };
+        ftp.trusted_cert = Some(expandrv_core::ftps::FtpTrustedCertificate {
+            sha256: "AB".repeat(32),
+            endpoint: ftp.endpoint(),
+        });
+        save_ftp_trust(&path, &original, "nas", updated.clone()).unwrap();
+        assert_eq!(Config::load(&path).unwrap().drives[0].backend, updated);
+        assert_eq!(std::fs::read(staged).unwrap(), b"pending upload");
+        assert!(
+            save_ftp_trust(&path, &original, "nas", original.drives[0].backend.clone()).is_err()
+        );
+        let mut fields = connection_fields(&updated);
+        fields.insert("host".into(), "different.example.com".into());
+        let edited = edited_backend(&updated, &fields).unwrap();
+        let BackendConfig::Ftp(ftp) = edited else {
+            panic!()
+        };
+        assert!(ftp.trusted_cert.is_none());
+    }
 
     #[test]
     fn editing_connection_keeps_credentials_and_rejects_unknown_fields() {

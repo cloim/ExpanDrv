@@ -4,6 +4,9 @@ import { useNavigate } from 'react-router-dom';
 import { CircleAlert, CircleCheck, Cloud, Folder, HardDrive, Loader2, LogIn, PlugZap, Server, Database, Network } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { Modal } from '../components/Modal';
+import { FtpCertificateModal } from '../ui/FtpCertificateModal';
+import { ftpCertificateProblem } from '../api';
+import type { CertificateApproval, FtpCertificateProblem } from '../api';
 import SelectControl from '../components/SelectControl';
 import { api, errorText } from '../api';
 import type { BackendInput, BackendKind, NewDrive, ProxyInput } from '../api';
@@ -200,6 +203,9 @@ export function AddDriveWizard() {
   const [autoMount, setAutoMount] = useState(true);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [test, setTest] = useState<TestState>({ phase: 'idle', message: '' });
+  const [certificateProblem, setCertificateProblem] = useState<FtpCertificateProblem | null>(null);
+  const [approvedCert, setApprovedCert] = useState<CertificateApproval | null>(null);
+  const connectionRevision = useRef(0);
   const [saving, setSaving] = useState(false);
   const [google, setGoogle] = useState<GoogleState>(GOOGLE_IDLE);
   const firstField = useRef<HTMLInputElement>(null);
@@ -229,6 +235,9 @@ export function AddDriveWizard() {
 
   const set = (key: string) => (e: ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const value = e.target.value;
+    connectionRevision.current += 1;
+    if (['host', 'port', 'tls', 'pinnedCertSha256'].includes(key)) setApprovedCert(null);
+    setCertificateProblem(null);
     setForm((f) => {
       const next = { ...f, [key]: value };
       // 암묵적 TLS로 바꾸면 기본 포트도 990으로 맞춥니다.
@@ -246,6 +255,9 @@ export function AddDriveWizard() {
   };
 
   const chooseKind = (k: BackendKind) => {
+    connectionRevision.current += 1;
+    setApprovedCert(null);
+    setCertificateProblem(null);
     setKind(k);
     setForm((f) => ({ ...f, port: DEFAULT_PORT[k] ?? '', username: k === 'ftp' && !f.username ? 'anonymous' : f.username }));
     setTest({ phase: 'idle', message: '' });
@@ -253,6 +265,13 @@ export function AddDriveWizard() {
   };
 
   const proxyInput = (): ProxyInput | null => (proxyOn && kind !== 'local' ? proxy : null);
+
+  const proxyChanged = () => {
+    connectionRevision.current += 1;
+    setApprovedCert(null);
+    setCertificateProblem(null);
+    setTest({ phase: 'idle', message: '' });
+  };
 
   const signIn = async () => {
     if (google.phase === 'running') {
@@ -272,14 +291,22 @@ export function AddDriveWizard() {
     }
   };
 
-  const runTest = async () => {
+  const runTest = async (approval = approvedCert) => {
     const e = validateConnection(kind, form, proxyOn, proxy, signedIn);
     setErrors(e);
     if (Object.keys(e).length) return;
     setTest({ phase: 'running', message: '' });
+    const revision = connectionRevision.current;
     try {
-      setTest({ phase: 'ok', message: await api.testConnection(toBackend(kind, form, google.session), proxyInput()) });
+      const message = await api.testConnection(toBackend(kind, form, google.session), proxyInput(), approval);
+      if (revision !== connectionRevision.current) return;
+      setApprovedCert(approval);
+      setCertificateProblem(null);
+      setTest({ phase: 'ok', message });
     } catch (err) {
+      if (revision !== connectionRevision.current) return;
+      setApprovedCert(null);
+      setCertificateProblem(ftpCertificateProblem(err));
       setTest({ phase: 'fail', message: errorText(err) });
     }
   };
@@ -317,11 +344,12 @@ export function AddDriveWizard() {
     };
     setSaving(true);
     try {
-      await api.addDrive(drive);
+      await api.addDrive(drive, approvedCert);
       toast.ok(`${id} 드라이브를 추가했습니다`);
       void refresh();
       close();
     } catch (err) {
+      setCertificateProblem(ftpCertificateProblem(err));
       toast.error(`저장하지 못했습니다: ${errorText(err)}`);
       setSaving(false);
     }
@@ -452,10 +480,16 @@ export function AddDriveWizard() {
           </Field>
           {input('remoteRoot', '원격 루트', { mono: true })}
         </div>
-        {form.tls !== 'none' ? <div className="flex flex-col gap-2 break-keep">
-          {input('pinnedCertSha256', '인증서 SHA-256 지문', { hint: '선택', mono: true })}
-          <p className="text-xs leading-relaxed text-ink-2">자체 서명 인증서나 사설 인증서를 사용하면 서버 관리자에게 확인한 SHA-256 지문을 입력하세요<br />비우면 Windows의 신뢰 저장소로 검증합니다</p>
-        </div> : null}
+        {form.tls !== 'none' ? <details className="rounded-lg border border-line p-3">
+          <summary className="cursor-pointer text-sm font-semibold">고급 설정{approvedCert ? ' | 인증서 확인됨' : form.pinnedCertSha256 ? ' | 수동 지문 설정됨' : ''}</summary>
+          <div className="mt-3 flex flex-col gap-2">
+            {input('pinnedCertSha256', '인증서 SHA-256 지문', { hint: '수동으로 인증서를 고정할 때 사용합니다', mono: true })}
+            {approvedCert ? <>
+              <code className="break-all text-xs">{approvedCert.sha256}</code>
+              <button type="button" className="btn btn-ghost self-start" onClick={() => { setApprovedCert(null); setTest({ phase: 'idle', message: '' }); }}>인증서 신뢰 해제</button>
+            </> : null}
+          </div>
+        </details> : null}
       </>
     ),
     gdrive: (
@@ -526,7 +560,7 @@ export function AddDriveWizard() {
   );
 
   return (
-    <Modal
+    <><Modal
       isOpen
       onClose={close}
       title="드라이브 추가"
@@ -596,7 +630,7 @@ export function AddDriveWizard() {
                 checked={proxyOn}
                 onChange={(v) => {
                   setProxyOn(v);
-                  setTest({ phase: 'idle', message: '' });
+                  proxyChanged();
                 }}
               />
               {proxyOn ? (
@@ -612,6 +646,7 @@ export function AddDriveWizard() {
                         onChange={(e) => {
                           setProxy((x) => ({ ...x, url: e.target.value }));
                           setErrors(({ proxyUrl: _, ...rest }) => rest);
+                          proxyChanged();
                         }}
                       />
                     )}
@@ -623,7 +658,7 @@ export function AddDriveWizard() {
                         className="control"
                         value={proxy.username}
                         autoComplete="off"
-                        onChange={(e) => setProxy((x) => ({ ...x, username: e.target.value }))}
+                        onChange={(e) => { setProxy((x) => ({ ...x, username: e.target.value })); proxyChanged(); }}
                       />
                     )}
                   </Field>
@@ -635,7 +670,7 @@ export function AddDriveWizard() {
                         type="password"
                         autoComplete="new-password"
                         value={proxy.password}
-                        onChange={(e) => setProxy((x) => ({ ...x, password: e.target.value }))}
+                        onChange={(e) => { setProxy((x) => ({ ...x, password: e.target.value })); proxyChanged(); }}
                       />
                     )}
                   </Field>
@@ -758,5 +793,8 @@ export function AddDriveWizard() {
         </div>
       ) : null}
     </Modal>
+    {certificateProblem ? <FtpCertificateModal problem={certificateProblem} busy={test.phase === 'running' || saving}
+      onClose={() => setCertificateProblem(null)} onApprove={(approval) => void runTest(approval)} /> : null}
+    </>
   );
 }

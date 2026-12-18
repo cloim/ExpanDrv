@@ -1,16 +1,17 @@
 import { useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Outlet, useNavigate } from 'react-router-dom';
-import { Check, Minus, Play, Plus, RefreshCw, Settings2, Square, Trash2, TriangleAlert } from 'lucide-react';
+import { Check, Minus, Play, Plus, RefreshCw, Settings2, ShieldAlert, Square, Trash2, TriangleAlert } from 'lucide-react';
 import { DataGrid } from '../components/DataGrid';
 import { Modal } from '../components/Modal';
-import { api, BACKEND_LABEL, errorText, STATE_LABEL, waitingUploads } from '../api';
-import type { DriveRow } from '../api';
+import { api, BACKEND_LABEL, errorText, ftpCertificateProblem, STATE_LABEL, waitingUploads } from '../api';
+import type { CertificateApproval, DriveRow, FtpCertificateProblem } from '../api';
 import { PageFrame } from '../shell/AppShell';
 import { useStatus } from '../status';
 import { IconButton, Led, Skeleton } from '../ui/controls';
 import { useToast } from '../ui/Toast';
 import { RecoveryPanel } from '../ui/RecoveryPanel';
+import { FtpCertificateModal } from '../ui/FtpCertificateModal';
 
 type Busy = Record<string, 'mount' | 'unmount' | 'delete'>;
 
@@ -99,7 +100,8 @@ export function DrivesPage() {
   const navigate = useNavigate();
   const [busy, setBusy] = useState<Busy>({});
   const [mountingAll, setMountingAll] = useState(false);
-  const [failure, setFailure] = useState<{ id: string; message: string } | null>(null);
+  const [failure, setFailure] = useState<{ id: string; message: string; certificate?: FtpCertificateProblem | null } | null>(null);
+  const [review, setReview] = useState<{ id: string; problem: FtpCertificateProblem } | null>(null);
   const [confirm, setConfirm] = useState<DriveRow | null>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
 
@@ -111,7 +113,9 @@ export function DrivesPage() {
       toast.ok(await work());
       setFailure((f) => f?.id === id ? null : f);
     } catch (e) {
-      setFailure({ id, message: errorText(e) });
+      const certificate = ftpCertificateProblem(e);
+      setFailure({ id, message: errorText(e), certificate });
+      if (certificate) setReview({ id, problem: certificate });
       toast.error(`${id}: ${errorText(e)}`);
     } finally {
       setBusy(({ [id]: _, ...rest }) => rest);
@@ -123,6 +127,16 @@ export function DrivesPage() {
     run(d.id, 'mount', async () => {
       await api.mount(d.id);
       return `${d.id}를 ${d.mountPoint}에 마운트했습니다`;
+    });
+  const approve = (id: string, approval: CertificateApproval) =>
+    run(id, 'mount', async () => {
+      try {
+        await api.updateFtpTrust(id, approval);
+      } finally {
+        setReview(null);
+      }
+      await api.mount(id);
+      return `${id} 인증서를 저장하고 다시 마운트했습니다`;
     });
   const unmount = (d: DriveRow) =>
     run(d.id, 'unmount', async () => {
@@ -142,9 +156,12 @@ export function DrivesPage() {
     try {
       const results = await api.mountAll();
       const failed = results.filter((r) => r.error);
-      setFailure(failed[0]?.error ? { id: failed[0].id, message: failed[0].error } : null);
+      const first = failed[0];
+      const certificate = ftpCertificateProblem(first?.error);
+      setFailure(first?.error ? { id: first.id, message: errorText(first.error), certificate } : null);
+      if (first && certificate) setReview({ id: first.id, problem: certificate });
       if (failed.length === 0) toast.ok(`드라이브 ${results.length}개를 마운트했습니다`);
-      for (const f of failed) toast.error(`${f.id}: ${f.error}`);
+      for (const f of failed) toast.error(`${f.id}: ${errorText(f.error)}`);
     } catch (e) {
       toast.error(errorText(e));
     } finally {
@@ -267,11 +284,11 @@ export function DrivesPage() {
               ) : (
                 <IconButton
                   small
-                  label={`${data.id} 마운트`}
-                  icon={Play}
+                  label={data.certificateError ? `${data.id} 인증서 확인` : `${data.id} 마운트`}
+                  icon={data.certificateError ? ShieldAlert : Play}
                   busy={b === 'mount'}
                   disabled={!!b || !data.configured}
-                  onClick={() => mount(data)}
+                  onClick={() => data.certificateError ? setReview({ id: data.id, problem: data.certificateError }) : mount(data)}
                 />
               )}
               <IconButton
@@ -300,7 +317,7 @@ export function DrivesPage() {
   );
 
   const failedDrive = rows.find((d) => d.state === 'failed' && d.message);
-  const recovery = failure ?? (failedDrive ? { id: failedDrive.id, message: failedDrive.message ?? '' } : null);
+  const recovery = failure ?? (failedDrive ? { id: failedDrive.id, message: failedDrive.message ?? '', certificate: failedDrive.certificateError } : null);
 
   return (
     <PageFrame
@@ -321,7 +338,9 @@ export function DrivesPage() {
     >
       <div className="rise flex min-h-0 flex-1 flex-col gap-3 p-5">
         <AgentStrip />
-          {recovery ? <RecoveryPanel message={recovery.message} onAction={() => navigate(`/drives/${encodeURIComponent(recovery.id)}`)} /> : null}
+        {recovery?.certificate ? <button type="button" className="btn btn-ghost self-start" onClick={() => {
+          if (recovery.certificate) setReview({ id: recovery.id, problem: recovery.certificate });
+        }}>{recovery.id} 서버 인증서 확인</button> : recovery ? <RecoveryPanel message={recovery.message} onAction={() => navigate(`/drives/${encodeURIComponent(recovery.id)}`)} /> : null}
         <div className="relative min-h-[300px] flex-1">
           <div className="absolute inset-0 flex">
             <DataGrid
@@ -369,6 +388,8 @@ export function DrivesPage() {
           </p>
         ) : null}
       </Modal>
+      {review ? <FtpCertificateModal problem={review.problem} busy={!!busy[review.id]} onClose={() => setReview(null)}
+        onApprove={(approval) => void approve(review.id, approval)} /> : null}
 
       <Outlet />
     </PageFrame>

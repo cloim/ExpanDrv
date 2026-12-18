@@ -3,6 +3,21 @@ import { invoke } from '@tauri-apps/api/core';
 
 export type DriveState = 'mounted' | 'unmounted' | 'failed';
 export type BackendKind = 'local' | 'webdav' | 'sftp' | 's3' | 'ftp' | 'gdrive';
+export interface FtpEndpoint { host: string; port: number; tls: 'none' | 'explicit' | 'implicit' }
+export type FtpCertificateIssue = 'unknownIssuer' | 'nameMismatch' | 'expired' | 'notValidYet' | 'changed' | 'malformed' | 'revoked' | 'badSignature' | 'other';
+export interface FtpCertificateProblem {
+  endpoint: FtpEndpoint;
+  stage: 'control' | 'data';
+  issues: FtpCertificateIssue[];
+  observedSha256: string;
+  previousSha256: string | null;
+  certificate: { sha256: string; subject: string; issuer: string; notBefore: string; notAfter: string; san: string[] } | null;
+}
+export interface CertificateApproval {
+  endpoint: FtpEndpoint;
+  sha256: string;
+  previousSha256: string | null;
+}
 
 export interface DriveRow {
   id: string;
@@ -11,6 +26,7 @@ export interface DriveRow {
   backend: string;
   state: DriveState;
   message: string | null;
+  certificateError: FtpCertificateProblem | null;
   /** 업로드가 끝나지 않은 파일 전체 수 */
   pendingUploads: number;
   /** 그중 전송 중이거나 닫을 때 바로 반영할 파일 수 */
@@ -42,7 +58,7 @@ export interface StatusView {
 
 export interface MountResult {
   id: string;
-  error: string | null;
+  error: string | FtpCertificateProblem | null;
 }
 
 export interface CacheSettings {
@@ -76,6 +92,7 @@ export interface DriveDetail {
   backend: BackendKind;
   connection: { label: string; value: string }[];
   connectionEdit: Record<string, string>;
+  trustedFtpSha256: string | null;
   secrets: SecretInfo[];
   cache: CacheSettings;
   transfer: TransferSettings;
@@ -191,7 +208,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   try {
     return await invoke<T>(cmd, args);
   } catch (e) {
-    throw new Error(typeof e === 'string' ? e : String(e), { cause: e });
+    throw new Error(errorText(e), { cause: e });
   }
 }
 
@@ -204,14 +221,15 @@ export const api = {
   mountAll: () => call<MountResult[]>('mount_all'),
   unmount: (id: string) => call<void>('unmount_drive', { id }),
   drive: (id: string) => call<DriveDetail>('get_drive', { id }),
-  addDrive: (drive: NewDrive) => call<string>('add_drive', { drive }),
+  addDrive: (drive: NewDrive, approval: CertificateApproval | null = null) => call<string>('add_drive', { drive, approval }),
   updateDrive: (id: string, patch: DrivePatch) => call<void>('update_drive', { id, patch }),
-  updateConnection: (id: string, fields: Record<string, string>) => call<string>('update_connection', { id, fields }),
+  updateConnection: (id: string, fields: Record<string, string>, approval: CertificateApproval | null = null) => call<string>('update_connection', { id, fields, approval }),
+  updateFtpTrust: (id: string, approval: CertificateApproval | null) => call<void>('update_ftp_trust', { id, approval }),
   setSecret: (id: string, field: string, value: string) =>
     call<void>('set_drive_secret', { id, field, value }),
   deleteDrive: (id: string) => call<number>('delete_drive', { id }),
-  testConnection: (backend: BackendInput, proxy: ProxyInput | null) =>
-    call<string>('test_connection', { backend, proxy }),
+  testConnection: (backend: BackendInput, proxy: ProxyInput | null, approval: CertificateApproval | null = null) =>
+    call<string>('test_connection', { backend, proxy, approval }),
   checkDrive: (id: string) => call<string>('check_drive', { id }),
   freeLetters: () => call<string[]>('free_drive_letters'),
   settings: () => call<SettingsView>('get_settings'),
@@ -245,5 +263,12 @@ export const STATE_LABEL: Record<DriveState, string> = {
 };
 
 export function errorText(e: unknown): string {
+  if (ftpCertificateProblem(e)) return 'FTPS 서버 인증서를 확인하세요';
   return e instanceof Error ? e.message : String(e);
+}
+
+export function ftpCertificateProblem(e: unknown): FtpCertificateProblem | null {
+  const value: unknown = e instanceof Error ? e.cause : e;
+  if (typeof value !== 'object' || value === null || !('issues' in value) || !('endpoint' in value)) return null;
+  return value as FtpCertificateProblem;
 }

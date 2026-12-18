@@ -57,15 +57,18 @@ impl Link {
     }
 
     /// 마운트합니다. 이미 마운트되어 있으면 성공으로 봅니다.
-    pub async fn mount(&mut self, id: &str) -> Result<()> {
+    pub async fn mount(&mut self, id: &str) -> crate::commands::ConnectionResult<()> {
         match self.call(&Request::Mount { id: id.to_owned() }).await? {
             Response::Ok
             | Response::Error {
                 code: ErrorCode::AlreadyMounted,
                 ..
             } => Ok(()),
-            Response::Error { message, .. } => Err(message),
-            other => Err(format!("예상하지 못한 응답: {other:?}")),
+            Response::FtpCertificateError(error) => {
+                Err(crate::commands::ConnectionError::Certificate(error))
+            }
+            Response::Error { message, .. } => Err(message.into()),
+            other => Err(format!("예상하지 못한 응답: {other:?}").into()),
         }
     }
 }

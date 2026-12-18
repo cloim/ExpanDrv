@@ -8,6 +8,7 @@ const COMMANDS: &[&str] = &[
     "add_drive",
     "update_drive",
     "update_connection",
+    "update_ftp_trust",
     "set_drive_secret",
     "delete_drive",
     "test_connection",

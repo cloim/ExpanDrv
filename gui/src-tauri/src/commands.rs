@@ -6,17 +6,57 @@ use expandrv_core::RemotePath;
 use expandrv_core::config::{
     BackendConfig, Config, NotificationConfig, ProxyConfig, SecretResolver,
 };
+use expandrv_core::ftps::{FtpCertificateError, FtpEndpoint, FtpTrustedCertificate};
 use expandrv_ipc::{AgentStatus, DriveState, Request};
 use expandrv_secrets::{CredentialStore, Secrets};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::State;
 
 /// 연결 확인 제한 시간
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const NEW_FTP_SCOPE: &str = "\0new-ftp";
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum ConnectionError {
+    Certificate(Box<FtpCertificateError>),
+    Message(String),
+}
+
+impl From<String> for ConnectionError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for ConnectionError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl From<expandrv_core::Error> for ConnectionError {
+    fn from(error: expandrv_core::Error) -> Self {
+        match error {
+            expandrv_core::Error::FtpCertificate(details) => Self::Certificate(details),
+            other => Self::Message(other.to_string()),
+        }
+    }
+}
+
+pub type ConnectionResult<T> = std::result::Result<T, ConnectionError>;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CertificateApproval {
+    pub endpoint: FtpEndpoint,
+    pub sha256: String,
+    pub previous_sha256: Option<String>,
+}
 
 pub struct Paths {
     pub config: PathBuf,
@@ -57,6 +97,7 @@ pub struct AppState {
     /// 설정 파일 읽기, 고치기, 쓰기를 한 번에 하나만 합니다.
     pub config_lock: Mutex<()>,
     pub google: GoogleAuth,
+    pub certificates: Mutex<HashMap<String, (Instant, Box<FtpCertificateError>)>>,
 }
 
 /// 브라우저 로그인 상태. 받은 갱신 토큰은 이 프로세스 메모리에만 두고 화면에는 표식만 줍니다.
@@ -109,6 +150,24 @@ impl GoogleAuth {
 }
 
 impl AppState {
+    fn observe<T>(&self, scope: &str, result: ConnectionResult<T>) -> ConnectionResult<T> {
+        if let Err(ConnectionError::Certificate(error)) = &result {
+            let mut observed = self.certificates.lock().unwrap_or_else(|e| e.into_inner());
+            observed.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(600));
+            observed.insert(scope.to_owned(), (Instant::now(), error.clone()));
+        }
+        result
+    }
+
+    fn certificate_for(&self, scope: &str) -> Option<Box<FtpCertificateError>> {
+        self.certificates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(scope)
+            .filter(|(time, _)| time.elapsed() < Duration::from_secs(600))
+            .map(|(_, error)| error.clone())
+    }
+
     fn edit<T>(&self, f: impl FnOnce(&Path) -> expandrv_core::Result<T>) -> Result<T> {
         let _g = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
         f(&self.paths.config).map_err(|e| e.to_string())
@@ -147,6 +206,7 @@ pub struct DriveRow {
     /// `mounted`, `unmounted`, `failed`
     pub state: &'static str,
     pub message: Option<String>,
+    pub certificate_error: Option<Box<FtpCertificateError>>,
     /// 업로드가 끝나지 않은 파일 전체 수
     pub pending_uploads: u64,
     /// 그중 전송 중이거나 닫을 때 바로 반영할 파일 수
@@ -178,6 +238,7 @@ fn state_of(s: &DriveState) -> (&'static str, Option<String>) {
         DriveState::Mounted => ("mounted", None),
         DriveState::Unmounted => ("unmounted", None),
         DriveState::Failed(m) => ("failed", Some(m.clone())),
+        DriveState::CertificateFailed(error) => ("failed", Some(error.to_string())),
     }
 }
 
@@ -197,6 +258,7 @@ pub fn merge_status(cfg: Option<&Config>, status: &AgentStatus) -> Vec<DriveRow>
                 backend: d.backend.kind().to_owned(),
                 state,
                 message,
+                certificate_error: live.and_then(|s| certificate_error(&s.state)),
                 pending_uploads: live.map_or(0, |s| s.pending_uploads),
                 uploading: live.map_or(0, |s| s.uploading),
                 failed_uploads: live.map_or(0, |s| s.failed_uploads),
@@ -219,6 +281,7 @@ pub fn merge_status(cfg: Option<&Config>, status: &AgentStatus) -> Vec<DriveRow>
             backend: s.backend.clone(),
             state,
             message,
+            certificate_error: certificate_error(&s.state),
             pending_uploads: s.pending_uploads,
             uploading: s.uploading,
             failed_uploads: s.failed_uploads,
@@ -229,6 +292,13 @@ pub fn merge_status(cfg: Option<&Config>, status: &AgentStatus) -> Vec<DriveRow>
         });
     }
     rows
+}
+
+fn certificate_error(state: &DriveState) -> Option<Box<FtpCertificateError>> {
+    match state {
+        DriveState::CertificateFailed(error) => Some(error.clone()),
+        _ => None,
+    }
 }
 
 pub async fn status_view(state: &AppState) -> Result<StatusView> {
@@ -273,19 +343,20 @@ pub async fn agent_status(state: State<'_, AppState>) -> Result<StatusView> {
 }
 
 #[tauri::command]
-pub async fn mount_drive(state: State<'_, AppState>, id: String) -> Result<()> {
+pub async fn mount_drive(state: State<'_, AppState>, id: String) -> ConnectionResult<()> {
     drives::check_id(&id).map_err(|e| e.to_string())?;
     if state.load()?.drive(&id).is_none() {
-        return Err(format!("드라이브 {id}가 없습니다"));
+        return Err(format!("드라이브 {id}가 없습니다").into());
     }
-    state.start_agent().await?.mount(&id).await
+    let result = state.start_agent().await?.mount(&id).await;
+    state.observe(&id, result)
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MountResult {
     pub id: String,
-    pub error: Option<String>,
+    pub error: Option<ConnectionError>,
 }
 
 /// 설정된 모든 드라이브를 마운트합니다(CLI `expandrv mount`와 같음).
@@ -300,7 +371,7 @@ pub async fn mount_all(state: State<'_, AppState>) -> Result<Vec<MountResult>> {
     for d in &cfg.drives {
         out.push(MountResult {
             id: d.id.clone(),
-            error: link.mount(&d.id).await.err(),
+            error: state.observe(&d.id, link.mount(&d.id).await).err(),
         });
     }
     Ok(out)
@@ -332,13 +403,40 @@ pub async fn get_drive(state: State<'_, AppState>, id: String) -> Result<DriveDe
 }
 
 #[tauri::command]
-pub async fn add_drive(state: State<'_, AppState>, mut drive: NewDrive) -> Result<String> {
+pub async fn add_drive(
+    state: State<'_, AppState>,
+    mut drive: NewDrive,
+    approval: Option<CertificateApproval>,
+) -> ConnectionResult<String> {
     state.google.attach(&mut drive.backend)?;
     let session = match &drive.backend {
         BackendInput::Gdrive { session, .. } => Some(session.clone()),
         _ => None,
     };
-    let id = state.edit(|p| drives::add_drive(p, &CredentialStore, drive))?;
+    let id = if let Some(approval) = approval {
+        require_unlocked(&state).await?;
+        let (mut drive, pending) = drives::build_drive(drive)?;
+        apply_certificate_approval(
+            &mut drive.backend,
+            state.certificate_for(NEW_FTP_SCOPE).as_deref(),
+            &approval,
+        )?;
+        let secrets = drives::TypedSecrets::new(pending.clone());
+        state.observe(
+            NEW_FTP_SCOPE,
+            probe_approval(
+                &drive.backend,
+                drive.proxy.as_ref(),
+                &secrets,
+                Some(&approval),
+            )
+            .await,
+        )?;
+        require_unlocked(&state).await?;
+        state.edit(|p| drives::store_new_drive(p, &CredentialStore, drive, &pending))?
+    } else {
+        state.edit(|p| drives::add_drive(p, &CredentialStore, drive))?
+    };
     // 저장한 갱신 토큰은 자격 증명 관리자에만 남깁니다.
     if let Some(session) = session {
         state.google.forget(&session);
@@ -500,7 +598,8 @@ pub async fn update_connection(
     state: State<'_, AppState>,
     id: String,
     fields: std::collections::BTreeMap<String, String>,
-) -> Result<String> {
+    approval: Option<CertificateApproval>,
+) -> ConnectionResult<String> {
     require_unlocked(&state).await?;
     let ensure_unmounted = || async {
         if let Some(mut link) = agent::connect(&state.paths.pipe).await?
@@ -520,8 +619,16 @@ pub async fn update_connection(
     let d = expected
         .drive(&id)
         .ok_or_else(|| format!("드라이브 {id}가 없습니다"))?;
-    let backend = drives::edited_backend(&d.backend, &fields).map_err(|e| e.to_string())?;
-    let message = probe(&backend, d.proxy.as_ref(), &Secrets).await?;
+    let mut backend = drives::edited_backend(&d.backend, &fields)?;
+    if let Some(approval) = &approval {
+        apply_certificate_approval(
+            &mut backend,
+            state.certificate_for(&id).as_deref(),
+            approval,
+        )?;
+    }
+    let result = probe_approval(&backend, d.proxy.as_ref(), &Secrets, approval.as_ref()).await;
+    let message = state.observe(&id, result)?;
     require_unlocked(&state).await?;
     ensure_unmounted().await?;
     let cache = state
@@ -531,7 +638,13 @@ pub async fn update_connection(
         .ok_or("캐시 위치를 확인하세요")?
         .join("cache")
         .join(&id);
-    state.edit(|p| drives::save_connection(p, &expected, &id, backend, &cache))?;
+    state.edit(|p| {
+        if drives::is_ftp_trust_change(&d.backend, &backend) {
+            drives::save_ftp_trust(p, &expected, &id, backend)
+        } else {
+            drives::save_connection(p, &expected, &id, backend, &cache)
+        }
+    })?;
     state.reload().await?;
     Ok(message)
 }
@@ -569,16 +682,128 @@ async fn probe(
     backend: &BackendConfig,
     proxy: Option<&ProxyConfig>,
     secrets: &dyn SecretResolver,
-) -> Result<String> {
+) -> ConnectionResult<String> {
     let work = async {
         let be = expandrv_backends::connect(backend, proxy, secrets).await?;
         let n = be.list(&RemotePath::root()).await?.len();
         Ok::<_, expandrv_core::Error>(format!("연결 성공: 루트 항목 {n}개"))
     };
     match tokio::time::timeout(CHECK_TIMEOUT, work).await {
-        Ok(r) => r.map_err(|e| e.to_string()),
+        Ok(r) => r.map_err(ConnectionError::from),
         Err(_) => Err("연결 확인 시간이 초과되었습니다".into()),
     }
+}
+
+async fn probe_approval(
+    backend: &BackendConfig,
+    proxy: Option<&ProxyConfig>,
+    secrets: &dyn SecretResolver,
+    approval: Option<&CertificateApproval>,
+) -> ConnectionResult<String> {
+    match probe(backend, proxy, secrets).await {
+        Err(ConnectionError::Certificate(mut error)) => {
+            // 재시도 중 서버 인증서가 바뀌면 실제로 저장된 이전 지문과 비교합니다.
+            if let Some(approval) = approval
+                && error.stage == expandrv_core::ftps::FtpTlsStage::Control
+            {
+                error.previous_sha256.clone_from(&approval.previous_sha256);
+            }
+            Err(ConnectionError::Certificate(error))
+        }
+        other => other,
+    }
+}
+
+fn apply_certificate_approval(
+    backend: &mut BackendConfig,
+    observed: Option<&FtpCertificateError>,
+    approval: &CertificateApproval,
+) -> ConnectionResult<()> {
+    let BackendConfig::Ftp(config) = backend else {
+        return Err("FTPS 연결에서만 인증서를 승인할 수 있습니다".into());
+    };
+    let Some(observed) = observed.filter(|error| error.can_approve()) else {
+        return Err("승인할 인증서를 다시 확인하세요".into());
+    };
+    let Some(cert) = &observed.certificate else {
+        return Err("서버 인증서를 다시 확인하세요".into());
+    };
+    if config.endpoint() != approval.endpoint
+        || observed.endpoint != approval.endpoint
+        || observed.previous_sha256 != approval.previous_sha256
+        || cert.sha256 != approval.sha256
+    {
+        return Err("연결 정보 또는 인증서가 바뀌었습니다. 다시 확인하세요".into());
+    }
+    let current_pin = config.pinned_cert_sha256.as_deref().or(config
+        .active_trusted_cert()
+        .map(|trusted| trusted.sha256.as_str()));
+    if current_pin.map(|pin| pin.replace([':', '-', ' '], "").to_ascii_uppercase())
+        != approval.previous_sha256
+    {
+        return Err("저장된 인증서가 바뀌었습니다. 다시 확인하세요".into());
+    }
+    config.pinned_cert_sha256 = None;
+    config.trusted_cert = Some(FtpTrustedCertificate {
+        sha256: cert.sha256.clone(),
+        endpoint: observed.endpoint.clone(),
+    });
+    Ok(())
+}
+
+/// 프로필의 연결 및 캐시 설정을 유지하면서 신뢰한 리프만 바꿉니다.
+#[tauri::command]
+pub async fn update_ftp_trust(
+    state: State<'_, AppState>,
+    id: String,
+    approval: Option<CertificateApproval>,
+) -> ConnectionResult<()> {
+    require_unlocked(&state).await?;
+    let expected = state.load()?;
+    let drive = expected.drive(&id).ok_or("드라이브를 찾을 수 없습니다")?;
+    let mut backend = drive.backend.clone();
+    let live = if let Some(mut link) = agent::connect(&state.paths.pipe).await? {
+        link.status()
+            .await?
+            .drives
+            .into_iter()
+            .find(|entry| entry.id == id)
+    } else {
+        None
+    };
+    if live
+        .as_ref()
+        .is_some_and(|entry| entry.state == DriveState::Mounted)
+    {
+        return Err("마운트를 해제한 뒤 인증서 신뢰를 변경하세요".into());
+    }
+    if let Some(approval) = approval {
+        let remembered = state.certificate_for(&id);
+        let live = live
+            .as_ref()
+            .and_then(|entry| certificate_error(&entry.state));
+        let observed = remembered
+            .as_deref()
+            .filter(|error| {
+                error
+                    .certificate
+                    .as_ref()
+                    .is_some_and(|cert| cert.sha256 == approval.sha256)
+            })
+            .or(live.as_deref());
+        apply_certificate_approval(&mut backend, observed, &approval)?;
+        let result =
+            probe_approval(&backend, drive.proxy.as_ref(), &Secrets, Some(&approval)).await;
+        state.observe(&id, result)?;
+    } else if let BackendConfig::Ftp(config) = &mut backend {
+        config.trusted_cert = None;
+    } else {
+        return Err("FTPS 프로필에서만 인증서 신뢰를 해제할 수 있습니다".into());
+    }
+    require_unlocked(&state).await?;
+    state.edit(|p| drives::save_ftp_trust(p, &expected, &id, backend))?;
+    state.reload().await?;
+    Ok(())
 }
 
 /// 저장하기 전에 입력한 연결 정보로 접속과 루트 목록 조회를 확인합니다. 비밀 값은 저장하지 않습니다.
@@ -587,32 +812,43 @@ pub async fn test_connection(
     state: State<'_, AppState>,
     backend: BackendInput,
     proxy: Option<ProxyInput>,
-) -> Result<String> {
+    approval: Option<CertificateApproval>,
+) -> ConnectionResult<String> {
     require_unlocked(&state).await?;
     let mut backend = backend;
     state.google.attach(&mut backend)?;
     // 대상 이름은 메모리 안에서 참조를 잇는 데만 씁니다.
     const ID: &str = "connection-test";
     let mut pending = Vec::new();
-    let backend = drives::build_backend(ID, backend, &mut pending).map_err(|e| e.to_string())?;
+    let mut backend = drives::build_backend(ID, backend, &mut pending)?;
     let proxy = drives::build_proxy(ID, proxy, None, &mut pending).map_err(|e| e.to_string())?;
-    probe(
+    if let Some(approval) = &approval {
+        apply_certificate_approval(
+            &mut backend,
+            state.certificate_for(NEW_FTP_SCOPE).as_deref(),
+            approval,
+        )?;
+    }
+    let result = probe_approval(
         &backend,
         proxy.as_ref(),
         &drives::TypedSecrets::new(pending),
+        approval.as_ref(),
     )
-    .await
+    .await;
+    state.observe(NEW_FTP_SCOPE, result)
 }
 
 /// 저장한 설정과 비밀 값으로 연결을 확인합니다(CLI `expandrv check`와 같음).
 #[tauri::command]
-pub async fn check_drive(state: State<'_, AppState>, id: String) -> Result<String> {
+pub async fn check_drive(state: State<'_, AppState>, id: String) -> ConnectionResult<String> {
     require_unlocked(&state).await?;
     let cfg = state.load()?;
     let d = cfg
         .drive(&id)
         .ok_or_else(|| format!("드라이브 {id}가 없습니다"))?;
-    probe(&d.backend, d.proxy.as_ref(), &Secrets).await
+    let result = probe(&d.backend, d.proxy.as_ref(), &Secrets).await;
+    state.observe(&id, result)
 }
 
 /// 쓰이지 않는 드라이브 문자(Z부터). 설정에 이미 잡힌 문자는 뺍니다.
@@ -849,4 +1085,63 @@ pub fn save_notifications(
     let mut config = Config::load(path)?;
     config.notifications = notifications.into();
     config.save(path)
+}
+
+#[cfg(test)]
+mod certificate_tests {
+    use super::*;
+    use expandrv_core::config::FtpTls;
+    use expandrv_core::ftps::{FtpCertificate, FtpCertificateIssue, FtpTlsStage};
+
+    #[test]
+    fn approval_requires_observed_leaf_and_current_profile_target() {
+        let mut backend = toml::from_str::<BackendConfig>(
+            r#"
+type = "ftp"
+host = "NAS.EXAMPLE.COM."
+port = 21
+tls = "explicit"
+"#,
+        )
+        .unwrap();
+        let sha256 = "AB".repeat(32);
+        let endpoint = FtpEndpoint::new("nas.example.com", 21, FtpTls::Explicit);
+        let problem = FtpCertificateError {
+            endpoint: endpoint.clone(),
+            stage: FtpTlsStage::Control,
+            issues: vec![FtpCertificateIssue::UnknownIssuer],
+            certificate: Some(FtpCertificate {
+                sha256: sha256.clone(),
+                subject: "CN=NAS".into(),
+                issuer: "CN=NAS".into(),
+                not_before: "2020-01-01T00:00:00Z".into(),
+                not_after: "2030-01-01T00:00:00Z".into(),
+                san: vec!["nas.example.com".into()],
+            }),
+            previous_sha256: None,
+            observed_sha256: sha256.clone(),
+        };
+        let mut approval = CertificateApproval {
+            endpoint,
+            sha256,
+            previous_sha256: None,
+        };
+        assert!(apply_certificate_approval(&mut backend, None, &approval).is_err());
+        approval.endpoint.port = 990;
+        assert!(apply_certificate_approval(&mut backend, Some(&problem), &approval).is_err());
+        approval.endpoint.port = 21;
+        let approved = approval.sha256.clone();
+        approval.sha256 = "CD".repeat(32);
+        assert!(apply_certificate_approval(&mut backend, Some(&problem), &approval).is_err());
+        approval.sha256 = approved.clone();
+        let mut data_problem = problem.clone();
+        data_problem.stage = FtpTlsStage::Data;
+        assert!(apply_certificate_approval(&mut backend, Some(&data_problem), &approval).is_err());
+        apply_certificate_approval(&mut backend, Some(&problem), &approval).unwrap();
+        let BackendConfig::Ftp(config) = &backend else {
+            panic!()
+        };
+        assert_eq!(config.active_trusted_cert().unwrap().sha256, approved);
+        assert!(apply_certificate_approval(&mut backend, Some(&problem), &approval).is_err());
+    }
 }
