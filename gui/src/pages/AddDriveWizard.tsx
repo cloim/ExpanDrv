@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CircleAlert, CircleCheck, Cloud, Folder, HardDrive, Loader2, LogIn, PlugZap, Server, Database, Network } from 'lucide-react';
+import { CircleAlert, CircleCheck, Cloud, Folder, HardDrive, Loader2, PlugZap, Server, Database, Network } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { FtpCertificateModal } from '../ui/FtpCertificateModal';
@@ -14,6 +14,7 @@ import { useStatus } from '../status';
 import { Field, Skeleton, Switch } from '../ui/controls';
 import { useToast } from '../ui/Toast';
 import { recoveryAdvice } from '../recovery';
+import { GoogleSignInButton } from '../ui/GoogleSignInButton';
 
 const KINDS: { kind: BackendKind; title: string; desc: string; icon: LucideIcon }[] = [
   { kind: 'webdav', title: 'WebDAV', desc: 'Nextcloud, NAS 등 HTTPS 파일 서버', icon: Cloud },
@@ -52,6 +53,7 @@ const DEFAULTS: Form = {
   secretAccessKey: '',
   tls: 'explicit',
   encoding: 'utf-8',
+  customClient: 'false',
   clientId: '',
   clientSecret: '',
   sharedDriveId: '',
@@ -106,8 +108,10 @@ function validateConnection(kind: BackendKind, f: Form, proxyOn: boolean, proxy:
       port();
       break;
     case 'gdrive':
-      need('clientId', 'OAuth 클라이언트 ID를 입력하세요');
-      need('clientSecret', '클라이언트 보안 비밀을 입력하세요');
+      if (f.customClient === 'true') {
+        need('clientId', 'OAuth 클라이언트 ID를 입력하세요');
+        need('clientSecret', '클라이언트 보안 비밀을 입력하세요');
+      }
       if (!DRIVE_ITEM_ID.test(f.sharedDriveId.trim())) e.sharedDriveId = '영문, 숫자, -, _만 쓸 수 있습니다';
       if (!DRIVE_ITEM_ID.test(f.rootFolderId.trim())) e.rootFolderId = '영문, 숫자, -, _만 쓸 수 있습니다';
       if (!signedIn) e.signIn = 'Google 계정으로 로그인하세요';
@@ -118,6 +122,13 @@ function validateConnection(kind: BackendKind, f: Form, proxyOn: boolean, proxy:
       e.proxyUrl = 'socks5://, socks5h:// 또는 http://호스트:포트 형식이어야 합니다';
   }
   return e;
+}
+
+/** 비어 있는 ID는 앱에 내장된 클라이언트를 뜻합니다. */
+function googleClient(f: Form): { clientId: string; clientSecret: string } {
+  return f.customClient === 'true'
+    ? { clientId: f.clientId.trim(), clientSecret: f.clientSecret }
+    : { clientId: '', clientSecret: '' };
 }
 
 function toBackend(kind: BackendKind, f: Form, googleSession = ''): BackendInput {
@@ -172,8 +183,7 @@ function toBackend(kind: BackendKind, f: Form, googleSession = ''): BackendInput
     case 'gdrive':
       return {
         type: 'gdrive',
-        clientId: f.clientId.trim(),
-        clientSecret: f.clientSecret,
+        ...googleClient(f),
         session: googleSession,
         sharedDriveId: f.sharedDriveId.trim(),
         rootFolderId: f.rootFolderId.trim(),
@@ -208,6 +218,7 @@ export function AddDriveWizard() {
   const connectionRevision = useRef(0);
   const [saving, setSaving] = useState(false);
   const [google, setGoogle] = useState<GoogleState>(GOOGLE_IDLE);
+  const [builtinClient, setBuiltinClient] = useState(false);
   const firstField = useRef<HTMLInputElement>(null);
   const kindField = useRef<HTMLInputElement>(null);
 
@@ -227,6 +238,17 @@ export function AddDriveWizard() {
   useEffect(() => {
     if (step > 0) window.setTimeout(() => firstField.current?.focus(), 0);
   }, [step]);
+
+  // 내장 클라이언트가 없는 빌드(직접 빌드한 경우)에서는 클라이언트를 입력받습니다.
+  useEffect(() => {
+    api
+      .googleBuiltinClient()
+      .catch(() => false)
+      .then((ok) => {
+        setBuiltinClient(ok);
+        if (!ok) setForm((f) => ({ ...f, customClient: 'true' }));
+      });
+  }, []);
 
   // 창을 닫으면 브라우저 로그인 대기도 멈춥니다.
   useEffect(() => () => void api.googleCancelSignIn().catch(() => false), []);
@@ -248,10 +270,12 @@ export function AddDriveWizard() {
     setErrors(({ [key]: _, ...rest }) => rest);
     setTest({ phase: 'idle', message: '' });
     // 로그인은 OAuth 클라이언트에 묶이므로 클라이언트를 바꾸면 다시 로그인합니다.
-    if (key === 'clientId' || key === 'clientSecret') {
-      if (google.phase === 'running') void api.googleCancelSignIn().catch(() => false);
-      setGoogle(GOOGLE_IDLE);
-    }
+    if (key === 'clientId' || key === 'clientSecret') resetGoogle();
+  };
+
+  const resetGoogle = () => {
+    if (google.phase === 'running') void api.googleCancelSignIn().catch(() => false);
+    setGoogle(GOOGLE_IDLE);
   };
 
   const chooseKind = (k: BackendKind) => {
@@ -281,10 +305,11 @@ export function AddDriveWizard() {
     const e = validateConnection(kind, form, proxyOn, proxy, true);
     setErrors(e);
     if (Object.keys(e).length) return;
+    const { clientId, clientSecret } = googleClient(form);
     setGoogle({ ...GOOGLE_IDLE, phase: 'running' });
     setTest({ phase: 'idle', message: '' });
     try {
-      const r = await api.googleSignIn(form.clientId.trim(), form.clientSecret, proxyInput());
+      const r = await api.googleSignIn(clientId, clientSecret, proxyInput());
       setGoogle({ phase: 'ok', session: r.session, account: r.account, message: '' });
     } catch (err) {
       setGoogle({ ...GOOGLE_IDLE, phase: 'fail', message: errorText(err) });
@@ -494,20 +519,41 @@ export function AddDriveWizard() {
     ),
     gdrive: (
       <>
-        <div className="grid grid-cols-2 gap-4">
-          {input('clientId', 'OAuth 클라이언트 ID', { placeholder: '1234-abc.apps.googleusercontent.com', mono: true, first: true })}
-          {input('clientSecret', '클라이언트 보안 비밀', { type: 'password' })}
-        </div>
-        <p className="break-keep text-xs leading-relaxed text-ink-3">
-          Google Cloud 콘솔에서 Google Drive API를 사용 설정하고 데스크톱 앱 유형의 OAuth 클라이언트를 만드세요
-          <br />
-          로그인 정보는 이 컴퓨터의 Windows 자격 증명 관리자에만 저장합니다
-        </p>
+        {builtinClient ? (
+          <Switch
+            label="직접 만든 OAuth 클라이언트 사용"
+            hint="회사 정책 등으로 별도 Google Cloud 프로젝트를 써야 할 때만 켭니다"
+            checked={form.customClient === 'true'}
+            onChange={(v) => {
+              setForm((f) => ({ ...f, customClient: String(v) }));
+              setErrors({});
+              setTest({ phase: 'idle', message: '' });
+              resetGoogle();
+            }}
+          />
+        ) : null}
+        {form.customClient === 'true' ? (
+          <>
+            <div className="grid grid-cols-2 gap-4">
+              {input('clientId', 'OAuth 클라이언트 ID', { placeholder: '1234-abc.apps.googleusercontent.com', mono: true, first: true })}
+              {input('clientSecret', '클라이언트 보안 비밀', { type: 'password' })}
+            </div>
+            <p className="break-keep text-xs leading-relaxed text-ink-3">
+              Google Cloud 콘솔에서 Google Drive API를 사용 설정하고 데스크톱 앱 유형의 OAuth 클라이언트를 만드세요
+            </p>
+          </>
+        ) : null}
         <div className="flex min-h-[44px] items-start gap-3 rounded-xl border border-line p-3">
-          <button type="button" className={`btn flex-none ${signedIn ? 'btn-ghost' : 'btn-primary'}`} onClick={() => void signIn()}>
-            {google.phase === 'running' ? <Loader2 size={16} className="spin" aria-hidden="true" /> : <LogIn size={16} aria-hidden="true" />}
-            {google.phase === 'running' ? '로그인 취소' : signedIn ? '다른 계정으로 로그인' : 'Google 계정으로 로그인'}
-          </button>
+          {google.phase === 'running' ? (
+            <button type="button" className="btn btn-ghost flex-none" onClick={() => void signIn()}>
+              <Loader2 size={16} className="spin" aria-hidden="true" />
+              로그인 취소
+            </button>
+          ) : (
+            <GoogleSignInButton onClick={() => void signIn()}>
+              {signedIn ? '다른 Google 계정으로 로그인' : 'Google 계정으로 로그인'}
+            </GoogleSignInButton>
+          )}
           <p className="min-w-0 self-center text-[13px]" role="status" aria-live="polite">
             {google.phase === 'running' ? (
               <span className="text-ink-2">브라우저에서 로그인하고 Drive 접근을 허용하세요</span>
@@ -528,6 +574,17 @@ export function AddDriveWizard() {
             )}
           </p>
         </div>
+        <p className="break-keep text-xs leading-relaxed text-ink-2">
+          ExpanDrv는 로그인한 계정의 Drive 파일을 이 PC의 드라이브로 표시하고, 직접 열거나 바꾼 내용을 읽고 쓰는 데만 사용합니다. 파일과 로그인
+          정보는 개발자 서버로 보내지 않습니다.{' '}
+          <button
+            type="button"
+            className="cursor-pointer font-semibold text-accent-ink underline underline-offset-2"
+            onClick={() => void api.openPrivacyPolicy().catch((e) => toast.error(errorText(e)))}
+          >
+            개인정보처리방침
+          </button>
+        </p>
         <div className="grid grid-cols-2 gap-4">
           {input('sharedDriveId', '공유 드라이브 ID', { hint: '비우면 내 드라이브', mono: true })}
           {input('rootFolderId', '루트 폴더 ID', { hint: '선택, 폴더 주소의 마지막 부분', mono: true })}

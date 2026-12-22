@@ -240,6 +240,9 @@ export const api = {
   setNotifications: (notifications: NotificationSettings) =>
     call<SettingsView>('set_notifications', { notifications }),
   stopAgent: () => call<boolean>('stop_agent'),
+  /** 내장 OAuth 클라이언트로 바로 로그인할 수 있는 빌드인지 확인합니다. */
+  googleBuiltinClient: () => call<boolean>('google_builtin_client'),
+  openPrivacyPolicy: () => call<void>('open_privacy_policy'),
   /** 기본 브라우저로 Google 로그인을 열고 끝날 때까지 기다립니다. */
   googleSignIn: (clientId: string, clientSecret: string, proxy: ProxyInput | null) =>
     call<GoogleSignIn>('google_sign_in', { clientId, clientSecret, proxy }),

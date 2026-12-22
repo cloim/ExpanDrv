@@ -382,7 +382,9 @@ export function DrivesPage() {
           <p className="leading-relaxed">
             <strong className="kbd-mono">{confirm.id}</strong> ({confirm.label}) 드라이브를 삭제할까요?
             <br />
-            설정과 이 드라이브용으로 저장한 비밀 값이 함께 지워집니다
+            설정, 저장한 비밀 값과 이 PC의 캐시가 함께 지워집니다
+            <br />
+            업로드를 기다리는 파일이 있으면 그 파일은 이 PC에 남깁니다
             <br />
             원격 저장소의 파일은 그대로 남습니다
           </p>
