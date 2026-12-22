@@ -241,14 +241,14 @@ enum AddBackend {
     },
     /// Google Drive(브라우저로 로그인)
     Gdrive {
-        /// Google Cloud 콘솔에서 만든 OAuth 클라이언트 ID(데스크톱 앱)
+        /// 직접 만든 OAuth 클라이언트 ID(데스크톱 앱). 비우면 내장 클라이언트 사용
         #[arg(long)]
-        client_id: String,
+        client_id: Option<String>,
         /// 클라이언트 보안 비밀을 담은 환경 변수 이름
-        #[arg(long, conflicts_with = "ask_client_secret")]
+        #[arg(long, conflicts_with = "ask_client_secret", requires = "client_id")]
         client_secret_env: Option<String>,
         /// 클라이언트 보안 비밀을 입력받아 자격 증명 관리자에 저장
-        #[arg(long)]
+        #[arg(long, requires = "client_id")]
         ask_client_secret: bool,
         /// 공유 드라이브 ID(비우면 내 드라이브)
         #[arg(long)]
@@ -406,7 +406,7 @@ fn backend_config(id: &str, b: AddBackend, asks: &mut Vec<Ask>) -> Result<Backen
             shared_drive,
             root_folder,
         } => BackendConfig::GoogleDrive(GoogleDriveConfig {
-            client_id: client_id.trim().to_owned(),
+            client_id: client_id.unwrap_or_default().trim().to_owned(),
             client_secret: secret_ref(
                 id,
                 "client_secret",
@@ -464,14 +464,12 @@ fn google_sign_in(
     secrets: &dyn SecretResolver,
 ) -> Result<(SecretString, Option<String>)> {
     use expandrv_backends::gdrive::{self, oauth};
-    let client = oauth::OAuthClient {
-        id: g.client_id.clone(),
-        secret: g
-            .client_secret
-            .as_ref()
-            .map(|s| secrets.resolve(s))
-            .transpose()?,
-    };
+    let secret = g
+        .client_secret
+        .as_ref()
+        .map(|s| secrets.resolve(s))
+        .transpose()?;
+    let client = oauth::client_for(&g.client_id, secret)?;
     let http = gdrive::sign_in_client(proxy, secrets)?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
@@ -850,15 +848,17 @@ fn run(cli: Cli) -> Result<()> {
             cfg.save(&cfg_path)?;
             notify_reload(&pipe);
             println!("삭제했습니다: {id}");
-            // 다시 만들 수 없는 암호화 블록 캐시는 지웁니다(업로드 대기 파일은 남김).
-            if let Ok(dir) = cache_dir(&id) {
-                let _ = std::fs::remove_dir_all(dir.join("blocks"));
-            }
             // 이 드라이브용으로 저장한 비밀 값(캐시 키 포함)도 지웁니다.
             let store = CredentialStore;
             for t in store.list(&format!("ExpanDrv/{id}/"))? {
                 store.delete(&t)?;
                 println!("비밀 값을 지웠습니다: {t}");
+            }
+            if !expandrv_core::remove_drive_cache(&data_dir()?.join("cache"), &id)? {
+                println!(
+                    "업로드를 기다리던 파일은 남겼습니다: {}",
+                    cache_dir(&id)?.join("staging").display()
+                );
             }
             Ok(())
         }
@@ -1270,6 +1270,29 @@ mod tests {
         };
         assert!(backend_config(&a.id, a.backend, &mut Vec::new()).is_err());
         assert!(Cli::try_parse_from(["expandrv", "login", "gd"]).is_ok());
+
+        // 클라이언트를 지정하지 않으면 내장 클라이언트를 쓰도록 ID를 비워 둡니다.
+        let cli = Cli::try_parse_from(["expandrv", "add", "gd", "G:", "gdrive"]).unwrap();
+        let Command::Add(a) = cli.command else {
+            panic!()
+        };
+        let mut asks = Vec::new();
+        let BackendConfig::GoogleDrive(g) = backend_config(&a.id, a.backend, &mut asks).unwrap()
+        else {
+            panic!()
+        };
+        assert!(g.client_id.is_empty() && g.client_secret.is_none() && asks.is_empty());
+        assert!(
+            Cli::try_parse_from([
+                "expandrv",
+                "add",
+                "gd",
+                "G:",
+                "gdrive",
+                "--ask-client-secret"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -350,12 +350,7 @@ impl GoogleDriveBackend {
         client_secret: Option<SecretString>,
         ep: Endpoints,
     ) -> Result<Self> {
-        let client_id = cfg.client_id.trim();
-        if client_id.is_empty() || client_id.contains(char::is_whitespace) {
-            return Err(Error::Config(
-                "OAuth 클라이언트 ID가 올바르지 않습니다".into(),
-            ));
-        }
+        let client = oauth::client_for(&cfg.client_id, client_secret)?;
         let shared_drive = cfg
             .shared_drive_id
             .as_deref()
@@ -375,10 +370,7 @@ impl GoogleDriveBackend {
             inner: Arc::new(Inner {
                 http,
                 ep,
-                client: OAuthClient {
-                    id: client_id.to_owned(),
-                    secret: client_secret,
-                },
+                client,
                 refresh_token,
                 token: tokio::sync::Mutex::new(None),
                 shared_drive,

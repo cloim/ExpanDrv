@@ -24,6 +24,8 @@ const COMMANDS: &[&str] = &[
     "lock_drives",
     "unlock_drives",
     "set_lock_pin",
+    "google_builtin_client",
+    "open_privacy_policy",
     "google_sign_in",
     "google_cancel_sign_in",
     "google_reauthorize",

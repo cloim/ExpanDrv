@@ -249,7 +249,8 @@ impl BackendConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoogleDriveConfig {
-    /// Google Cloud 콘솔에서 만든 OAuth 클라이언트 ID(데스크톱 앱 유형)
+    /// 직접 만든 OAuth 클라이언트 ID(데스크톱 앱 유형). 비우면 앱에 내장된 클라이언트를 씁니다.
+    #[serde(default)]
     pub client_id: String,
     /// 데스크톱 앱 클라이언트 보안 비밀. Google 토큰 엔드포인트가 PKCE와 함께 요구합니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]

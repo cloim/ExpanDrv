@@ -30,6 +30,8 @@
     "allow-launch-drive",
     "allow-set-auto-lock",
     "allow-set-notifications",
+    "allow-google-builtin-client",
+    "allow-open-privacy-policy",
     "allow-google-sign-in",
     "allow-google-cancel-sign-in",
     "allow-google-reauthorize"

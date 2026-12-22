@@ -847,6 +847,25 @@ async fn renames_moves_and_trashes() {
     assert_eq!(be.stat(&p("/m")).await.unwrap().modified, Some(t));
 }
 
+#[test]
+fn an_empty_client_id_selects_the_builtin_client() {
+    let builtin = || {
+        Some(OAuthClient {
+            id: "builtin".into(),
+            secret: Some(SecretString::from("bs")),
+        })
+    };
+    let c = oauth::select_client(" ", None, builtin()).unwrap();
+    assert_eq!(c.id, "builtin");
+    assert!(c.secret.is_some());
+    // 직접 만든 클라이언트에는 내장 보안 비밀을 섞지 않습니다.
+    let c = oauth::select_client(" cid ", None, builtin()).unwrap();
+    assert_eq!(c.id, "cid");
+    assert!(c.secret.is_none());
+    assert!(oauth::select_client("", None, None).is_err());
+    assert!(oauth::select_client("a b", None, builtin()).is_err());
+}
+
 #[tokio::test]
 async fn sign_in_receives_the_loopback_redirect_and_exchanges_the_code() {
     let token = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -34,6 +34,10 @@ if (-not (Test-Path -LiteralPath $license)) { Invoke-WebRequest -Uri $dependency
 Write-Host "WinFsp $($dependency.version): SHA-256와 배포자 전자서명 검증 완료"
 
 if (-not $SkipBuild) {
+    # Google 로그인용 공용 OAuth 클라이언트는 저장소에 두지 않고 환경 변수로만 받습니다.
+    $googleClient = @('EXPANDRV_GOOGLE_CLIENT_ID', 'EXPANDRV_GOOGLE_CLIENT_SECRET') | Where-Object { [Environment]::GetEnvironmentVariable($_) }
+    if (@($googleClient).Count -eq 1) { throw 'EXPANDRV_GOOGLE_CLIENT_ID와 EXPANDRV_GOOGLE_CLIENT_SECRET을 함께 지정하세요.' }
+    if (@($googleClient).Count -eq 0) { Write-Warning 'Google OAuth 클라이언트 없이 빌드합니다. 사용자가 클라이언트 ID를 직접 입력해야 합니다.' }
     Push-Location (Join-Path $projectRoot 'gui')
     try { Invoke-Checked '프런트엔드 빌드' { npm.cmd run build } }
     finally { Pop-Location }

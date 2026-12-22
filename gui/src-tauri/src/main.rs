@@ -73,6 +73,8 @@ fn main() {
             commands::lock_drives,
             commands::unlock_drives,
             commands::set_lock_pin,
+            commands::google_builtin_client,
+            commands::open_privacy_policy,
             commands::google_sign_in,
             commands::google_cancel_sign_in,
             commands::google_reauthorize,

@@ -38,6 +38,47 @@ impl std::fmt::Debug for OAuthClient {
     }
 }
 
+/// 릴리스 빌드에 넣은 ExpanDrv 공용 클라이언트. 저장소에는 값을 두지 않고 빌드 환경 변수로 받습니다.
+/// 데스크톱 앱의 보안 비밀은 실행 파일에서 꺼낼 수 있어 기밀이 아니며, 로그인은 PKCE로 보호합니다.
+pub fn builtin_client() -> Option<OAuthClient> {
+    let id = option_env!("EXPANDRV_GOOGLE_CLIENT_ID")?.trim();
+    let secret = option_env!("EXPANDRV_GOOGLE_CLIENT_SECRET")?.trim();
+    (!id.is_empty() && !secret.is_empty()).then(|| OAuthClient {
+        id: id.to_owned(),
+        secret: Some(SecretString::from(secret)),
+    })
+}
+
+/// 설정의 클라이언트 ID로 쓸 클라이언트를 고릅니다. ID가 비어 있으면 내장 클라이언트입니다.
+pub fn client_for(id: &str, secret: Option<SecretString>) -> Result<OAuthClient> {
+    select_client(id, secret, builtin_client())
+}
+
+pub(crate) fn select_client(
+    id: &str,
+    secret: Option<SecretString>,
+    builtin: Option<OAuthClient>,
+) -> Result<OAuthClient> {
+    let id = id.trim();
+    if id.is_empty() {
+        return builtin.ok_or_else(|| {
+            Error::Config(
+                "이 빌드에는 Google 클라이언트가 내장되어 있지 않습니다. 직접 만든 OAuth 클라이언트 ID를 입력하세요"
+                    .into(),
+            )
+        });
+    }
+    if id.contains(char::is_whitespace) {
+        return Err(Error::Config(
+            "OAuth 클라이언트 ID가 올바르지 않습니다".into(),
+        ));
+    }
+    Ok(OAuthClient {
+        id: id.to_owned(),
+        secret,
+    })
+}
+
 /// 로그인 결과. 갱신 토큰은 자격 증명 관리자에 저장합니다.
 pub struct Authorization {
     pub refresh_token: SecretString,

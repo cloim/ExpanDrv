@@ -211,9 +211,9 @@ pub fn drive_item_id(what: &str, value: Option<String>) -> Result<Option<String>
     Ok(Some(v))
 }
 
-/// OAuth 클라이언트 ID
+/// OAuth 클라이언트 ID. 비우면 내장 클라이언트를 뜻합니다.
 pub fn check_client_id(value: &str) -> Result<String> {
-    let v = required("OAuth 클라이언트 ID", value, 256)?;
+    let v = optional("OAuth 클라이언트 ID", Some(value.to_owned()), 256)?.unwrap_or_default();
     if v.contains(char::is_whitespace) {
         return Err(bad("OAuth 클라이언트 ID에 공백을 넣을 수 없습니다"));
     }
@@ -538,6 +538,11 @@ pub fn build_backend(
             login,
         } => {
             let client_id = check_client_id(&client_id)?;
+            if client_id.is_empty() && client_secret.as_ref().is_some_and(Secret::provided) {
+                return Err(bad(
+                    "클라이언트 보안 비밀을 쓰려면 OAuth 클라이언트 ID도 입력하세요",
+                ));
+            }
             let login = login.ok_or_else(|| bad("Google 계정으로 로그인하세요"))?;
             if login.client_id != client_id {
                 return Err(bad(
@@ -1114,12 +1119,14 @@ pub fn drive_detail(d: &DriveConfig, stored: &[String]) -> DriveDetail {
                 Some(&c.refresh_token),
                 stored,
             ));
-            secrets.push(secret_info(
-                "client_secret",
-                "클라이언트 보안 비밀",
-                c.client_secret.as_ref(),
-                stored,
-            ));
+            if !c.client_id.is_empty() {
+                secrets.push(secret_info(
+                    "client_secret",
+                    "클라이언트 보안 비밀",
+                    c.client_secret.as_ref(),
+                    stored,
+                ));
+            }
             vec![
                 f("계정", c.account.as_deref().unwrap_or("-")),
                 f(
@@ -1130,7 +1137,13 @@ pub fn drive_detail(d: &DriveConfig, stored: &[String]) -> DriveDetail {
                     },
                 ),
                 f("루트 폴더 ID", c.root_folder_id.as_deref().unwrap_or("-")),
-                f("OAuth 클라이언트 ID", &c.client_id),
+                f(
+                    "OAuth 클라이언트 ID",
+                    match c.client_id.as_str() {
+                        "" => "ExpanDrv 기본",
+                        id => id,
+                    },
+                ),
             ]
         }
     };

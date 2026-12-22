@@ -459,6 +459,33 @@ fn typed_secrets_resolve_only_entered_values() {
     );
 }
 
+#[test]
+fn google_drive_uses_the_builtin_client_when_the_id_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let store = MemStore::default();
+    // 보안 비밀만 있으면 어느 클라이언트인지 알 수 없습니다.
+    assert!(
+        add_drive(
+            &cfg_path,
+            &store,
+            google_input("", Some(login("", "1//rt")))
+        )
+        .is_err()
+    );
+    let mut d = google_input("", Some(login("", "1//rt")));
+    if let BackendInput::Gdrive { client_secret, .. } = &mut d.backend {
+        *client_secret = None;
+    }
+    add_drive(&cfg_path, &store, d).unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+    let d = cfg.drive("gd").unwrap();
+    let detail = drive_detail(d, &store.list("ExpanDrv/gd/").unwrap());
+    assert_eq!(detail.secrets.len(), 1, "갱신 토큰만 보입니다");
+    set_google_login(&cfg_path, &store, "gd", login("", "1//new")).unwrap();
+    assert!(set_google_login(&cfg_path, &store, "gd", login("cid", "1//x")).is_err());
+}
+
 fn google_input(client_id: &str, login: Option<GoogleLogin>) -> NewDrive {
     let mut d: NewDrive = json(serde_json::json!({
         "id": "gd", "label": "Google", "mountPoint": "g:", "readOnly": false, "autoMount": true,

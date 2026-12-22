@@ -18,6 +18,7 @@ use tauri::State;
 
 /// 연결 확인 제한 시간
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const PRIVACY_URL: &str = "https://expandrv.cloimism.com/privacy/";
 const NEW_FTP_SCOPE: &str = "\0new-ftp";
 
 #[derive(Debug, Serialize)]
@@ -175,6 +176,12 @@ impl AppState {
 
     fn load(&self) -> Result<Config> {
         self.edit(Config::load)
+    }
+
+    /// 드라이브별 캐시 폴더를 모아 둔 곳(`%LOCALAPPDATA%\ExpanDrv\cache`)
+    fn cache_root(&self) -> Result<PathBuf> {
+        let data = self.paths.log_dir.parent();
+        Ok(data.ok_or("캐시 위치를 확인하세요")?.join("cache"))
     }
 
     /// 설정을 바꾼 뒤 실행 중인 에이전트가 있으면 다시 읽게 합니다.
@@ -457,10 +464,12 @@ pub struct GoogleSignIn {
 async fn sign_in(
     state: &AppState,
     http: expandrv_backends::gdrive::HttpClient,
-    client: expandrv_backends::gdrive::oauth::OAuthClient,
+    // 설정에 저장할 ID. 비어 있으면 내장 클라이언트입니다.
+    client_id: String,
+    client_secret: Option<secrecy::SecretString>,
 ) -> Result<drives::GoogleLogin> {
     use expandrv_backends::gdrive::{self, oauth};
-    let client_id = client.id.clone();
+    let client = oauth::client_for(&client_id, client_secret).map_err(|e| e.to_string())?;
     let task = tokio::spawn(async move {
         let auth = oauth::sign_in(&http, &client, |url| {
             if let Err(e) = oauth::open_browser(url) {
@@ -516,11 +525,8 @@ pub async fn google_sign_in(
         &drives::TypedSecrets::new(pending),
     )
     .map_err(|e| e.to_string())?;
-    let client = expandrv_backends::gdrive::oauth::OAuthClient {
-        id: client_id,
-        secret: client_secret.and_then(Secret::into_value),
-    };
-    let login = sign_in(&state, http, client).await?;
+    let secret = client_secret.and_then(Secret::into_value);
+    let login = sign_in(&state, http, client_id, secret).await?;
     let n = state
         .google
         .next
@@ -534,6 +540,18 @@ pub async fn google_sign_in(
         .unwrap_or_else(|e| e.into_inner())
         .insert(session.clone(), login);
     Ok(GoogleSignIn { session, account })
+}
+
+/// 클라이언트를 따로 입력하지 않고 로그인할 수 있는 빌드인지 알려 줍니다.
+#[tauri::command]
+pub fn google_builtin_client() -> bool {
+    expandrv_backends::gdrive::oauth::builtin_client().is_some()
+}
+
+/// 개인정보처리방침을 기본 브라우저로 엽니다. 화면이 임의 주소를 열지 못하게 주소를 고정합니다.
+#[tauri::command]
+pub fn open_privacy_policy() -> Result<()> {
+    expandrv_backends::gdrive::oauth::open_browser(PRIVACY_URL).map_err(|e| e.to_string())
 }
 
 /// 진행 중인 Google 로그인을 멈춥니다. 멈춘 로그인이 있었으면 true입니다.
@@ -561,11 +579,7 @@ pub async fn google_reauthorize(state: State<'_, AppState>, id: String) -> Resul
         .map_err(|e| format!("클라이언트 보안 비밀을 읽지 못했습니다: {e}"))?;
     let http = expandrv_backends::gdrive::sign_in_client(d.proxy.as_ref(), &Secrets)
         .map_err(|e| e.to_string())?;
-    let client = expandrv_backends::gdrive::oauth::OAuthClient {
-        id: g.client_id.clone(),
-        secret,
-    };
-    let login = sign_in(&state, http, client).await?;
+    let login = sign_in(&state, http, g.client_id.clone(), secret).await?;
     let account = login.account.clone();
     state.edit(|p| drives::set_google_login(p, &CredentialStore, &id, login))?;
     let mounted = match agent::connect(&state.paths.pipe).await? {
@@ -631,13 +645,7 @@ pub async fn update_connection(
     let message = state.observe(&id, result)?;
     require_unlocked(&state).await?;
     ensure_unmounted().await?;
-    let cache = state
-        .paths
-        .log_dir
-        .parent()
-        .ok_or("캐시 위치를 확인하세요")?
-        .join("cache")
-        .join(&id);
+    let cache = state.cache_root()?.join(&id);
     state.edit(|p| {
         if drives::is_ftp_trust_change(&d.backend, &backend) {
             drives::save_ftp_trust(p, &expected, &id, backend)
@@ -660,7 +668,7 @@ pub async fn set_drive_secret(
     state.reload().await
 }
 
-/// 마운트 중이면 거부합니다. 설정과 함께 이 드라이브의 자격 증명도 지웁니다.
+/// 마운트 중이면 거부합니다. 설정과 함께 이 드라이브의 자격 증명과 로컬 캐시도 지웁니다.
 #[tauri::command]
 pub async fn delete_drive(state: State<'_, AppState>, id: String) -> Result<usize> {
     if let Some(mut link) = agent::connect(&state.paths.pipe).await?
@@ -675,6 +683,9 @@ pub async fn delete_drive(state: State<'_, AppState>, id: String) -> Result<usiz
     }
     let n = state.edit(|p| drives::delete_drive(p, &CredentialStore, &id))?;
     state.reload().await?;
+    let cache_root = state.cache_root()?;
+    expandrv_core::remove_drive_cache(&cache_root, &id)
+        .map_err(|e| format!("드라이브는 삭제했지만 로컬 캐시를 지우지 못했습니다: {e}"))?;
     Ok(n)
 }
 
