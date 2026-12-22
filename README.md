@@ -85,7 +85,7 @@ pwsh -NoProfile -File scripts/package.ps1
 
 MSI는 WinFsp가 이미 배포된 환경의 관리자 설치용입니다. WinFsp 2.1 이상이 없으면 설치를 중단하고 EXE 사용을 안내합니다. 두 형식을 같은 컴퓨터에 함께 설치하지 말고 배포 형식 하나를 선택하세요.
 
-Google 로그인용 공용 OAuth 클라이언트를 넣으려면 빌드할 때 `EXPANDRV_GOOGLE_CLIENT_ID`와 `EXPANDRV_GOOGLE_CLIENT_SECRET` 환경 변수를 함께 지정합니다. 값은 저장소에 커밋하지 않습니다. 홈페이지와 정책 페이지 원본은 `site/`에 있으며 `pwsh -File scripts/build-site.ps1 -ContactEmail <문의 주소>`로 `target/site`에 만듭니다.
+Google 로그인용 공용 OAuth 클라이언트를 넣으려면 빌드할 때 `EXPANDRV_GOOGLE_CLIENT_ID`와 `EXPANDRV_GOOGLE_CLIENT_SECRET` 환경 변수를 함께 지정합니다. 값은 저장소에 커밋하지 않습니다. 홈페이지와 정책 페이지 원본은 `site/`에 있으며 `pwsh -File scripts/build-site.ps1 -ContactEmail <문의 주소>`로 `target/site`에 만들고, `cf deploy target/site`로 배포합니다.
 
 GitHub Releases(`cloim/ExpanDrv`)에 `v<버전>` 태그로 정식 릴리스를 게시할 때는 생성된 `ExpanDrv_<버전>_x64-setup.exe`, `ExpanDrv_<버전>_x64_en-US.msi`, `ExpanDrv_<버전>_manifest.json` 세 산출물을 첨부합니다. 매니페스트에는 패키지 파일명, 바이트 크기, SHA-256 해시와 서명 상태가 기록되며, 클라이언트 에이전트의 트레이 업데이트 채널이 이 계약을 바탕으로 다운로드 무결성을 검증합니다.
 

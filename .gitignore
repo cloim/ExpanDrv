@@ -28,6 +28,9 @@ $RECYCLE.BIN/
 *.tmp
 .cache/
 
+# Cloudflare 배포 산출물
+/.cloudflare/
+
 # 패키지 의존성
 node_modules/
 vendor/
