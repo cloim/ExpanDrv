@@ -85,6 +85,8 @@ pwsh -NoProfile -File scripts/package.ps1
 
 MSI는 WinFsp가 이미 배포된 환경의 관리자 설치용입니다. WinFsp 2.1 이상이 없으면 설치를 중단하고 EXE 사용을 안내합니다. 두 형식을 같은 컴퓨터에 함께 설치하지 말고 배포 형식 하나를 선택하세요.
 
+Google 로그인용 공용 OAuth 클라이언트를 넣으려면 빌드할 때 `EXPANDRV_GOOGLE_CLIENT_ID`와 `EXPANDRV_GOOGLE_CLIENT_SECRET` 환경 변수를 함께 지정합니다. 값은 저장소에 커밋하지 않습니다. 홈페이지와 정책 페이지 원본은 `site/`에 있으며 `pwsh -File scripts/build-site.ps1 -ContactEmail <문의 주소>`로 `target/site`에 만듭니다.
+
 GitHub Releases(`cloim/ExpanDrv`)에 `v<버전>` 태그로 정식 릴리스를 게시할 때는 생성된 `ExpanDrv_<버전>_x64-setup.exe`, `ExpanDrv_<버전>_x64_en-US.msi`, `ExpanDrv_<버전>_manifest.json` 세 산출물을 첨부합니다. 매니페스트에는 패키지 파일명, 바이트 크기, SHA-256 해시와 서명 상태가 기록되며, 클라이언트 에이전트의 트레이 업데이트 채널이 이 계약을 바탕으로 다운로드 무결성을 검증합니다.
 
 업그레이드와 제거 전에 에이전트를 종료하며 남은 업로드를 기다립니다. 종료에 실패하면 설치 작업을 중단합니다. 제거할 때 설정, 자격 증명, 캐시와 업로드 저널, 공용 WinFsp 런타임을 보존합니다. 탐색기 메뉴는 제거하는 실행 파일 경로에 연결된 항목만 해제합니다.
@@ -123,8 +125,8 @@ expandrv add bucket B: --proxy socks5h://proxy.example.com:1080 s3 https://s3.ex
 # 환경 변수 참조도 쓸 수 있습니다(--password-env, --secret-env 등)
 expandrv add ftp1 F: ftp ftp.example.com --user me --password-env FTP_PASSWORD
 
-# Google Drive: 클라이언트 보안 비밀을 입력받은 뒤 기본 브라우저로 로그인
-expandrv add gd G: --label Google gdrive --client-id 1234-abc.apps.googleusercontent.com --ask-client-secret
+# Google Drive: 기본 브라우저로 로그인
+expandrv add gd G: --label Google gdrive
 expandrv login gd           # 로그인이 만료되거나 취소되었을 때 다시 로그인
 
 expandrv list               # 드라이브와 마운트 상태
@@ -137,7 +139,7 @@ expandrv secret list                # 저장한 비밀 값 대상 이름(값은 
 expandrv autostart enable           # 시작 앱 등록: 로그인할 때 창 없이 시작하고 --auto-mount 드라이브 마운트
 ```
 
-`--ask-*` 옵션은 터미널이면 화면에 보이지 않게 입력받고, 파이프로 실행하면 표준 입력 한 줄을 읽습니다. 저장 위치는 `ExpanDrv/<드라이브 id>/<항목>`이고, `expandrv remove`로 드라이브를 지우면 함께 지워집니다.
+`--ask-*` 옵션은 터미널이면 화면에 보이지 않게 입력받고, 파이프로 실행하면 표준 입력 한 줄을 읽습니다. 저장 위치는 `ExpanDrv/<드라이브 id>/<항목>`이고, `expandrv remove`나 GUI에서 드라이브를 지우면 이 PC의 캐시와 함께 지워집니다. 업로드를 기다리는 파일이 있으면 그 파일은 남깁니다.
 
 설정 파일은 `~/.config/ExpanDrv/config.toml`이고, 캐시와 업로드 대기 파일은 `%LOCALAPPDATA%\ExpanDrv\cache\<id>`에 있습니다. 드라이브별로 다음 값을 조정할 수 있습니다.
 
@@ -170,12 +172,18 @@ password = { from = "env", var = "NAS_PASSWORD" }
 
 ### Google Drive
 
-Google Drive는 사용자가 만든 OAuth 클라이언트로 연결합니다. 처음 한 번 아래처럼 준비합니다.
+GUI의 **드라이브 추가 → Google Drive**에서 **Google 계정으로 로그인**을 누릅니다. 기본 브라우저에서 로그인하고 Drive 접근을 허용하면 `127.0.0.1` 루프백 주소로 결과를 받습니다. 완료 페이지가 보이면 브라우저 창을 닫아도 됩니다. CLI에서는 `expandrv add gd G: gdrive`를 실행합니다.
+
+데이터 처리 방식은 [개인정보처리방침](https://expandrv.cloimism.com/privacy/)에서 확인할 수 있습니다.
+
+#### 직접 만든 OAuth 클라이언트
+
+별도 Google Cloud 프로젝트를 써야 하거나 직접 빌드해 내장 클라이언트가 없으면 OAuth 클라이언트를 만들어 입력합니다.
 
 1. [Google Cloud 콘솔](https://console.cloud.google.com/)에서 프로젝트를 만들고 **Google Drive API**를 사용 설정합니다.
 2. **OAuth 동의 화면**을 구성합니다. 외부 앱을 테스트 상태로 두면 테스트 사용자로 등록한 계정만 로그인할 수 있고, 갱신 토큰이 7일 뒤 만료됩니다. 계속 쓰려면 앱을 게시하세요.
 3. **사용자 인증 정보 → OAuth 클라이언트 ID 만들기**에서 유형을 **데스크톱 앱**으로 선택하고 클라이언트 ID와 보안 비밀을 복사합니다.
-4. GUI의 **드라이브 추가 → Google Drive**에서 두 값을 입력하고 **Google 계정으로 로그인**을 누릅니다. 기본 브라우저에서 로그인하고 Drive 접근을 허용하면 `127.0.0.1` 루프백 주소로 결과를 받습니다. 완료 페이지가 보이면 브라우저 창을 닫아도 됩니다.
+4. 드라이브 추가 화면에서 **직접 만든 OAuth 클라이언트 사용**을 켜고 두 값을 입력합니다. 내장 클라이언트가 없는 빌드에서는 입력란이 바로 보입니다. CLI에서는 `--client-id`와 `--ask-client-secret`을 함께 지정합니다.
 
 갱신 토큰과 클라이언트 보안 비밀은 자격 증명 관리자(`ExpanDrv/<id>/refresh_token`, `ExpanDrv/<id>/client_secret`)에 저장하고, 설정 파일에는 참조와 계정 이메일만 남깁니다. 접근 토큰은 메모리에만 두고 만료 전에 갱신합니다. 로그인이 만료되면 드라이브 속성의 **다시 로그인** 또는 `expandrv login <id>`를 사용하고, 마운트 중이면 해제한 뒤 다시 마운트하세요.
 
@@ -188,7 +196,7 @@ Google Drive는 사용자가 만든 OAuth 클라이언트로 연결합니다. �
 ```toml
 [drive.backend]
 type = "gdrive"
-client_id = "1234-abc.apps.googleusercontent.com"
+client_id = "1234-abc.apps.googleusercontent.com"   # 비우면 내장 클라이언트(client_secret도 생략)
 client_secret = { from = "credential", target = "ExpanDrv/gd/client_secret" }
 refresh_token = { from = "credential", target = "ExpanDrv/gd/refresh_token" }
 shared_drive_id = "0AbCdEf..."   # 선택: 공유 드라이브
