@@ -88,7 +88,7 @@ time = { version = "0.3", features = ["parsing"], optional = true }
 sha2 = { version = "0.10", optional = true }
 
 # SFTP
-russh = { version = "0.65.1", default-features = false, features = ["ring", "rsa"], optional = true }
+russh = { version = "0.66.2", default-features = false, features = ["ring", "rsa"], optional = true }
 russh-sftp = { version = "3.0.1", optional = true }
 hmac = { version = "0.13", optional = true }
 sha1 = { version = "0.11", optional = true }

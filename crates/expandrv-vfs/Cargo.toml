@@ -18,8 +18,10 @@ lru = "0.19"
 rusqlite = { version = "0.41", features = ["bundled"] }
 async-trait = "0.1"
 ring = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
+expandrv-secrets.workspace = true
 expandrv-backends.workspace = true
 
 [lints]
