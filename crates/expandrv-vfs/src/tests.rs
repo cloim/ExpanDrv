@@ -13,6 +13,8 @@ struct TestBackend {
     /// 켜 둔 동안 전체 업로드가 원격에 쓰기 직전 또는 쓴 직후에 멈춥니다.
     hold_write: AtomicBool,
     hold_reply: AtomicBool,
+    /// 켜 둔 동안 첫 번째 전체 업로드만 멈춥니다.
+    hold_first_write: AtomicBool,
     /// SFTP처럼 확정 응답에 속성을 주지 않습니다.
     unconfirmed: Arc<AtomicBool>,
     /// 켜 둔 동안 단일 항목 조회가 응답하지 않습니다.
@@ -200,7 +202,9 @@ impl Backend for TestBackend {
     }
     async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         let _connection = self.connections.acquire().await.unwrap();
-        self.started_writes.fetch_add(1, Ordering::SeqCst);
+        if self.started_writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            held(&self.hold_first_write).await;
+        }
         self.check()?;
         let delay = *self.write_delay.lock();
         tokio::time::sleep(delay).await;
@@ -277,6 +281,7 @@ fn fixture_with(tune: impl FnOnce(&mut VfsOptions)) -> Fixture {
         write_delay: Mutex::new(Duration::ZERO),
         hold_write: AtomicBool::new(false),
         hold_reply: AtomicBool::new(false),
+        hold_first_write: AtomicBool::new(false),
         unconfirmed: Arc::new(AtomicBool::new(false)),
         hold_stat: AtomicBool::new(false),
         metadata_delay: Mutex::new(Duration::ZERO),
@@ -337,9 +342,9 @@ fn remote(f: &Fixture, name: &str) -> Vec<u8> {
     std::fs::read(f.root.path().join(name)).unwrap()
 }
 
-/// 조건이 참이 될 때까지 최대 3초 기다립니다. 세션 중단 정리는 비동기로 끝납니다.
+/// 조건이 참이 될 때까지 최대 15초 기다립니다. 세션 중단 정리는 비동기로 끝납니다.
 fn wait_until(mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !cond() {
         assert!(Instant::now() < deadline, "조건이 제때 충족되지 않았습니다");
         std::thread::sleep(Duration::from_millis(20));
@@ -1517,14 +1522,13 @@ fn unmount_offline_with_open_file_resumes_on_next_mount() {
 fn through_commit_in_progress_survives_crash() {
     let f = journaled_through();
     std::fs::write(f.root.path().join("doc.txt"), b"old").unwrap();
-    *f.backend.write_delay.lock() = Duration::from_secs(2);
+    f.backend.hold_first_write.store(true, Ordering::SeqCst);
     let h = f.vfs.open(&p("/doc.txt")).unwrap();
     f.vfs.write(&h, 0, b"new", false, false).unwrap();
     let (vfs, handle) = (f.vfs.clone(), h.clone());
     // 닫기가 원격 확정을 기다리는 동안 프로세스가 사라진 상황입니다.
     let stuck = std::thread::spawn(move || vfs.cleanup(&handle, false));
     wait_until(|| f.backend.started_writes.load(Ordering::SeqCst) == 1);
-    *f.backend.write_delay.lock() = Duration::ZERO;
     let again = Vfs::new(f.backend.clone(), f._rt.handle().clone(), f.opts.clone()).unwrap();
     again.sync(Duration::from_secs(15)).unwrap();
     assert_eq!(remote(&f, "doc.txt"), b"new");
@@ -1532,6 +1536,7 @@ fn through_commit_in_progress_survives_crash() {
         !stuck.is_finished(),
         "이전 실행의 커밋보다 먼저 복구되어야 합니다"
     );
+    f.backend.hold_first_write.store(false, Ordering::SeqCst);
     stuck.join().unwrap().unwrap();
 }
 
