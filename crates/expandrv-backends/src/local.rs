@@ -45,7 +45,7 @@ impl UploadSession for LocalUpload {
         Ok(())
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<Entry> {
+    async fn finish(mut self: Box<Self>) -> Result<Option<Entry>> {
         let mut f = self.file.take().ok_or(Error::Cancelled)?;
         f.flush().await?;
         drop(f);
@@ -53,7 +53,7 @@ impl UploadSession for LocalUpload {
             let _ = tokio::fs::remove_file(&self.tmp).await;
             return Err(e.into());
         }
-        stat_local(&self.target, &self.name).await
+        stat_local(&self.target, &self.name).await.map(Some)
     }
 
     async fn abort(mut self: Box<Self>) {
@@ -160,7 +160,7 @@ impl Backend for LocalBackend {
         Ok(Bytes::from(buf))
     }
 
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         let target = self.local(path);
         match source {
             WriteSource::Bytes(b) => tokio::fs::write(&target, &b).await?,
@@ -168,7 +168,9 @@ impl Backend for LocalBackend {
                 tokio::fs::copy(&src, &target).await?;
             }
         }
-        stat_local(&target, path.name().unwrap_or("")).await
+        stat_local(&target, path.name().unwrap_or(""))
+            .await
+            .map(Some)
     }
 
     async fn begin_upload(
@@ -365,7 +367,7 @@ mod tests {
         s.flush().await.unwrap();
         // 확정 전에는 대상이 그대로입니다.
         assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"old");
-        let e = s.finish().await.unwrap();
+        let e = s.finish().await.unwrap().unwrap();
         assert_eq!(e.size, 11);
         assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"hello world");
 

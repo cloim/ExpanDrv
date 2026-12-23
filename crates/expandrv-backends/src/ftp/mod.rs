@@ -605,7 +605,7 @@ impl UploadSession for FtpUpload {
             .map_err(|e| Error::Network(format!("FTP 데이터 전송 실패: {e}")))
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<Entry> {
+    async fn finish(mut self: Box<Self>) -> Result<Option<Entry>> {
         let stream = self.stream.take().ok_or(Error::Cancelled)?;
         let mut c = self.conn.take().ok_or(Error::Cancelled)?;
         let done = tokio::time::timeout(OP_TIMEOUT, stream.finish()).await;
@@ -620,6 +620,12 @@ impl UploadSession for FtpUpload {
             }
             Err(_) => return Err(Error::Timeout),
         }
+        if !(self.feats.mlst && self.clock.needs_check()) {
+            if !c.poisoned {
+                return_idle(&self.idle, &self.state, c);
+            }
+            return Ok(None);
+        }
         let entry = match stat_on(&mut c, self.feats, &self.remote).await {
             Ok(e) => Ok(e),
             Err(f) if f.is_broken() => Err(f.into_error()),
@@ -629,11 +635,9 @@ impl UploadSession for FtpUpload {
             return_idle(&self.idle, &self.state, c);
         }
         let mut entry = entry?;
-        if self.feats.mlst {
-            self.clock.observe_upload(&entry, SystemTime::now());
-            self.clock.apply(&mut entry);
-        }
-        Ok(entry)
+        self.clock.observe_upload(&entry, SystemTime::now());
+        self.clock.apply(&mut entry);
+        Ok(Some(entry))
     }
 
     async fn abort(mut self: Box<Self>) {
@@ -1207,30 +1211,34 @@ impl Backend for FtpBackend {
         self.read_fresh(&remote, offset, len, keep_open).await
     }
 
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         let (feats, remote) = (self.feats, self.remote(path));
         self.drop_parked(&remote);
         let name = path.name().unwrap_or("").to_owned();
         let size = source.len();
         let source = Arc::new(source);
-        let mut entry = self
+        let check_clock = feats.mlst && self.clock.needs_check();
+        let entry = self
             .run(transfer_budget(size), move |c| {
                 let (remote, source, name) = (remote.clone(), Arc::clone(&source), name.clone());
                 Box::pin(async move {
                     write_on(c, &remote, &source).await?;
+                    if !check_clock {
+                        return Ok(None);
+                    }
                     match stat_on(c, feats, &remote).await {
-                        Ok(e) => Ok(e),
+                        Ok(e) => Ok(Some(e)),
                         Err(f) if f.is_broken() => Err(f),
-                        Err(_) => Ok(Entry::file(name, size)),
+                        Err(_) => Ok(Some(Entry::file(name, size))),
                     }
                 })
             })
             .await?;
-        if feats.mlst {
+        Ok(entry.map(|mut entry| {
             self.clock.observe_upload(&entry, SystemTime::now());
             self.clock.apply(&mut entry);
-        }
-        Ok(entry)
+            entry
+        }))
     }
 
     async fn begin_upload(

@@ -18,6 +18,8 @@ fn file(id: &str, name: &str, mime: &str) -> DriveFile {
         created_time: None,
         md5_checksum: Some("abc".into()),
         version: Some("7".into()),
+        trashed: None,
+        parents: None,
         capabilities: None,
     }
 }
@@ -250,6 +252,7 @@ impl MockState {
     fn meta(f: &MockFile) -> serde_json::Value {
         let mut v = serde_json::json!({
             "id": f.id, "name": f.name, "modifiedTime": f.modified,
+            "parents": [f.parent], "trashed": f.trashed,
             "mimeType": if f.folder {
                 FOLDER_MIME
             } else if f.doc {
@@ -421,6 +424,14 @@ impl MockState {
             (serde_json::from_slice(&r.body).unwrap(), None)
         };
         let target = (method == "PATCH").then(|| id.unwrap().to_owned());
+        if let Some(id) = &target
+            && !self.files.iter().any(|f| f.id == *id)
+        {
+            return json_resp(
+                404,
+                serde_json::json!({"error": {"code": 404, "message": "nf"}}),
+            );
+        }
         let (name, parent) = match &target {
             Some(_) => (String::new(), String::new()),
             None => (
@@ -468,7 +479,8 @@ impl MockState {
             Some(id) => id,
             None => self.add(name, parent, false, b""),
         };
-        let f = self.find(&id).unwrap();
+        // 실제 Drive처럼 휴지통에 있는 파일도 ID로 고칠 수 있습니다.
+        let f = self.files.iter_mut().find(|f| f.id == id).unwrap();
         f.data = data;
         f.clone()
     }
@@ -755,7 +767,7 @@ async fn uploads_small_large_and_streamed_files() {
         up.write(0, Bytes::from_static(b"x")).await,
         Err(Error::Unsupported(_))
     ));
-    let e = up.finish().await.unwrap();
+    let e = up.finish().await.unwrap().unwrap();
     assert_eq!(e.size as usize, 9 * MIB);
     let tail = be
         .read_range(&p("/up/stream.bin"), (9 * MIB - 2) as u64, 2)
@@ -776,7 +788,123 @@ async fn uploads_small_large_and_streamed_files() {
         .begin_upload(&p("/up/empty"), UploadHint::default())
         .await
         .unwrap();
-    assert_eq!(up.finish().await.unwrap().size, 0);
+    assert_eq!(up.finish().await.unwrap().unwrap().size, 0);
+
+    // 작은 파일은 세션 없이 요청 하나로 확정하고, 취소하면 원격에 아무것도 남기지 않습니다.
+    let sessions = |st: &StdMutex<MockState>| {
+        let st = st.lock().unwrap();
+        st.log
+            .iter()
+            .filter(|l| l.contains("/upload/session/"))
+            .count()
+    };
+    let before = sessions(&st);
+    for text in [&b"first"[..], b"second"] {
+        let mut up = be
+            .begin_upload(&p("/up/tiny.txt"), UploadHint::default())
+            .await
+            .unwrap();
+        up.write(0, Bytes::from_static(text)).await.unwrap();
+        assert_eq!(up.finish().await.unwrap().unwrap().size, text.len() as u64);
+    }
+    let mut up = be
+        .begin_upload(&p("/up/tiny.txt"), UploadHint::default())
+        .await
+        .unwrap();
+    up.write(0, Bytes::from_static(b"cancelled")).await.unwrap();
+    up.abort().await;
+    assert_eq!(sessions(&st), before);
+    assert_eq!(
+        &be.read_range(&p("/up/tiny.txt"), 0, 6).await.unwrap()[..],
+        b"second"
+    );
+    let listed = be.list(&p("/up")).await.unwrap();
+    assert_eq!(listed.iter().filter(|e| e.name == "tiny.txt").count(), 1);
+
+    // 한 요청 한도보다 크고 조각보다 작은 파일은 확정할 때 세션을 엽니다.
+    let mut up = be
+        .begin_upload(&p("/up/mid.bin"), UploadHint::default())
+        .await
+        .unwrap();
+    up.write(0, Bytes::from(vec![3u8; 6 * MIB])).await.unwrap();
+    assert_eq!(up.finish().await.unwrap().unwrap().size as usize, 6 * MIB);
+    assert_eq!(sessions(&st), before + 1);
+}
+
+/// 열 때 찾은 파일은 저장할 때 다시 찾지 않습니다. 그사이 원격에서 옮기거나 지운 파일이면 그 파일이 아니라
+/// 저장하려던 경로에 새로 올립니다.
+#[tokio::test]
+async fn recent_file_is_reused_unless_it_moved_away() {
+    let (be, st) = mock().await;
+    let put = |text: &'static [u8]| WriteSource::Bytes(Bytes::from_static(text));
+    let lookups = || {
+        let st = st.lock().unwrap();
+        st.log
+            .iter()
+            .filter(|l| l.starts_with("GET /drive/v3/files"))
+            .count()
+    };
+    be.mkdir(&p("/doc")).await.unwrap();
+    be.write(&p("/doc/a.txt"), put(b"v1")).await.unwrap();
+    be.stat(&p("/doc/a.txt")).await.unwrap();
+    let before = lookups();
+    let mut up = be
+        .begin_upload(&p("/doc/a.txt"), UploadHint::default())
+        .await
+        .unwrap();
+    up.write(0, Bytes::from_static(b"v2")).await.unwrap();
+    up.finish().await.unwrap().unwrap();
+    assert_eq!(lookups(), before);
+
+    for (n, gone) in ["trashed", "renamed", "moved", "deleted"]
+        .into_iter()
+        .enumerate()
+    {
+        for streaming in [true, false] {
+            be.stat(&p("/doc/a.txt")).await.unwrap();
+            let id = {
+                let mut st = st.lock().unwrap();
+                let i = st
+                    .files
+                    .iter()
+                    .position(|f| f.name == "a.txt" && !f.trashed && f.parent != "elsewhere")
+                    .unwrap();
+                let id = st.files[i].id.clone();
+                match gone {
+                    "trashed" => st.files[i].trashed = true,
+                    "renamed" => st.files[i].name = format!("b{n}{streaming}.txt"),
+                    "moved" => st.files[i].parent = "elsewhere".into(),
+                    _ => drop(st.files.remove(i)),
+                }
+                id
+            };
+            if streaming {
+                let mut up = be
+                    .begin_upload(&p("/doc/a.txt"), UploadHint::default())
+                    .await
+                    .unwrap();
+                up.write(0, Bytes::from_static(b"kept")).await.unwrap();
+                // VFS는 이 오류를 받으면 보관한 전체 내용으로 다시 올립니다.
+                assert!(up.finish().await.is_err(), "{gone}");
+            }
+            be.write(&p("/doc/a.txt"), put(b"kept")).await.unwrap();
+            let got = be.read_range(&p("/doc/a.txt"), 0, 4).await.unwrap();
+            assert_eq!(&got[..], b"kept", "{gone}");
+            let st = st.lock().unwrap();
+            let now = st
+                .files
+                .iter()
+                .find(|f| f.name == "a.txt" && !f.trashed && f.parent != "elsewhere")
+                .unwrap();
+            assert_ne!(now.id, id, "{gone}");
+        }
+    }
+
+    // 이 드라이브에서 지운 파일의 ID도 다시 쓰지 않습니다.
+    be.stat(&p("/doc/a.txt")).await.unwrap();
+    be.delete(&p("/doc/a.txt"), EntryKind::File).await.unwrap();
+    be.write(&p("/doc/a.txt"), put(b"again")).await.unwrap();
+    assert_eq!(be.stat(&p("/doc/a.txt")).await.unwrap().size, 5);
 }
 
 #[tokio::test]

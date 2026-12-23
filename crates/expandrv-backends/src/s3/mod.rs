@@ -533,7 +533,7 @@ impl Backend for S3Backend {
         }
     }
 
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         if path.is_root() {
             return Err(Error::IsADirectory);
         }
@@ -542,7 +542,7 @@ impl Backend for S3Backend {
             WriteSource::Bytes(b) => self.put_bytes(&key, b).await?,
             WriteSource::File { path: src, .. } => self.put_file(&key, &src).await?,
         }
-        self.stat(path).await
+        Ok(None)
     }
 
     async fn begin_upload(
@@ -557,7 +557,6 @@ impl Backend for S3Backend {
         Ok(Box::new(S3Upload {
             backend: self.clone(),
             key: self.key(path),
-            path: path.clone(),
             part,
             buf: BytesMut::new(),
             upload_id: None,
@@ -677,7 +676,6 @@ fn normalize_prefix(raw: &str) -> Result<String> {
 struct S3Upload {
     backend: S3Backend,
     key: String,
-    path: RemotePath,
     part: u64,
     buf: BytesMut,
     upload_id: Option<String>,
@@ -747,7 +745,7 @@ impl UploadSession for S3Upload {
         self.reap(0).await
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<Entry> {
+    async fn finish(mut self: Box<Self>) -> Result<Option<Entry>> {
         let res = async {
             match self.upload_id.clone() {
                 None => {
@@ -767,7 +765,7 @@ impl UploadSession for S3Upload {
                         .await?;
                 }
             }
-            self.backend.stat(&self.path).await
+            Ok(None)
         }
         .await;
         if res.is_err() {

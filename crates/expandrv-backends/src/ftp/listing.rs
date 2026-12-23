@@ -2,18 +2,34 @@
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use expandrv_core::{Entry, EntryKind};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// 보정이 필요 없던 서버를 다시 확인하는 간격. 서머타임이 시작되면 그때부터 필요할 수 있습니다.
+const CLOCK_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// 현지 시각을 UTC로 보고하는 서버의 보정값. 백엔드의 모든 연결과 세션이 공유합니다.
 #[derive(Default)]
 pub(super) struct ServerClock {
     seconds: AtomicI64,
+    /// 업로드한 파일의 시각으로 보정이 필요한지 마지막으로 확인한 시각
+    checked_at: Mutex<Option<Instant>>,
 }
 
 impl ServerClock {
     pub fn offset(&self) -> i64 {
         self.seconds.load(Ordering::SeqCst)
+    }
+
+    /// 업로드 직후의 시각을 확인해야 하는지 여부
+    pub fn needs_check(&self) -> bool {
+        self.offset() == 0
+            && self
+                .checked_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none_or(|at| at.elapsed() >= CLOCK_CHECK_INTERVAL)
     }
 
     /// 방금 업로드한 파일의 원시 MLST 시각으로만 보정값을 한 번 확정합니다.
@@ -24,6 +40,7 @@ impl ServerClock {
         let Some(reported) = entry.modified else {
             return;
         };
+        *self.checked_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let delta = match reported.duration_since(now) {
             Ok(d) => d.as_secs_f64(),
             Err(e) => -e.duration().as_secs_f64(),
@@ -347,6 +364,28 @@ mod tests {
             clock.observe_upload(&entry, now);
             assert_eq!(clock.offset(), expected, "{delta}");
         }
+    }
+
+    #[test]
+    fn server_clock_is_rechecked_only_after_interval() {
+        let clock = ServerClock::default();
+        let now = SystemTime::now();
+        let mut entry = Entry::file("a", 1);
+        assert!(clock.needs_check());
+        clock.observe_upload(&entry, now);
+        assert!(clock.needs_check(), "시각을 모르면 확인한 것이 아닙니다");
+        entry.modified = Some(now);
+        clock.observe_upload(&entry, now);
+        assert!(!clock.needs_check());
+        let Some(old) = Instant::now().checked_sub(CLOCK_CHECK_INTERVAL) else {
+            return;
+        };
+        *clock.checked_at.lock().unwrap() = Some(old);
+        assert!(clock.needs_check());
+        entry.modified = Some(now + Duration::from_secs(3600));
+        clock.observe_upload(&entry, now);
+        assert_eq!(clock.offset(), 3600);
+        assert!(!clock.needs_check());
     }
 
     #[test]

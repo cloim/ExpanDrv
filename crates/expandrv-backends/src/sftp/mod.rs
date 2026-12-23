@@ -5,13 +5,15 @@ mod ssh_config;
 
 use crate::proxy::Proxy;
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use expandrv_core::config::{SecretResolver, SftpConfig};
 use expandrv_core::{
     Backend, Capabilities, Entry, EntryKind, Error, Quota, RemotePath, Result, UploadHint,
     UploadSession, WriteSource,
 };
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use futures::stream::StreamExt;
 use known_hosts::HostKeyCheck;
 use russh::client;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -21,16 +23,17 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// SSH 연결 하나에 여는 SFTP 채널 수. OpenSSH sftp-server는 채널마다 요청을 순서대로 처리합니다.
 const CHANNELS: usize = 4;
 /// 한 작업에서 동시에 보내는 읽기/쓰기 요청 수
 const MAX_INFLIGHT: usize = 16;
 const READ_CHUNK: u64 = 64 * 1024;
+/// 올릴 로컬 파일을 한 번에 읽는 크기
+const READ_BUF: usize = 256 * 1024;
 /// SFTP v3 서버가 반드시 받아야 하는 최소 쓰기 크기
 const WRITE_CHUNK_MIN: u64 = 32 * 1024;
 const WRITE_CHUNK_MAX: u64 = 64 * 1024;
@@ -58,6 +61,8 @@ struct Conn {
     statvfs: bool,
     read_chunk: u64,
     write_chunk: u64,
+    /// 열린 핸들의 권한을 바꿀 수 있는 서버인지 여부. 한 번 실패하면 끕니다.
+    fsetstat: AtomicBool,
 }
 
 impl Conn {
@@ -245,11 +250,10 @@ impl Backend for SftpBackend {
         with_conn!(self, 1, |c| read_range(&c, &p, offset, len).await)
     }
 
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         let p = self.remote(path);
-        let name = path.name().unwrap_or("");
         // 임시 파일에 올린 뒤 교체하므로 재시도해도 결과가 같습니다.
-        with_conn!(self, 1, |c| write_file(&c, &p, name, &source).await)
+        with_conn!(self, 1, |c| write_file(&c, &p, &source).await)
     }
 
     async fn begin_upload(
@@ -258,14 +262,12 @@ impl Backend for SftpBackend {
         hint: UploadHint,
     ) -> Result<Box<dyn UploadSession>> {
         let p = self.remote(path);
-        let name = path.name().ok_or(Error::IsADirectory)?.to_owned();
-        with_conn!(self, 1, |c| open_upload(
-            c.clone(),
-            &p,
-            &name,
-            hint.new_file
-        )
-        .await)
+        if path.is_root() {
+            return Err(Error::IsADirectory);
+        }
+        with_conn!(self, 1, |c| open_upload(c.clone(), &p, hint.new_file)
+            .await
+            .map(|up| Box::new(up) as Box<dyn UploadSession>))
     }
 
     async fn mkdir(&self, path: &RemotePath) -> Result<Entry> {
@@ -452,6 +454,7 @@ async fn open_conn(t: &Target) -> Result<Conn> {
         posix_rename: ext.posix_rename,
         statvfs: ext.statvfs,
         read_chunk: ext.read_len.map_or(READ_CHUNK, |l| l.min(READ_CHUNK)),
+        fsetstat: AtomicBool::new(true),
         write_chunk: ext
             .write_len
             .map_or(WRITE_CHUNK_MIN, |l| l.clamp(1, WRITE_CHUNK_MAX)),
@@ -875,85 +878,45 @@ async fn read_exact_or_eof(
     Ok(buf)
 }
 
-/// 업로드가 취소되어 퓨처가 중간에 버려지면 남은 임시 파일을 백그라운드에서 지웁니다.
-struct TempCleanup {
-    conn: Option<Arc<Conn>>,
-    path: String,
-}
-
-impl TempCleanup {
-    fn disarm(&mut self) {
-        self.conn = None;
+async fn write_file(c: &Arc<Conn>, target: &str, source: &WriteSource) -> Result<Option<Entry>> {
+    let fsetstat = c.fsetstat.load(Ordering::Relaxed);
+    match send_file(c, target, source).await {
+        // 이번에 처음 안 서버 제약이면 권한을 먼저 확인하는 방식으로 다시 올립니다.
+        Err(_) if fsetstat && !c.fsetstat.load(Ordering::Relaxed) => {
+            send_file(c, target, source).await
+        }
+        r => r,
     }
 }
 
-impl Drop for TempCleanup {
-    fn drop(&mut self) {
-        let Some(conn) = self.conn.take() else {
-            return;
-        };
-        let path = std::mem::take(&mut self.path);
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                if let Err(e) = conn.pick().remove(path.as_str()).await {
-                    tracing::debug!(%path, error = %e, "취소된 업로드 임시 파일 정리 실패");
+async fn send_file(c: &Arc<Conn>, target: &str, source: &WriteSource) -> Result<Option<Entry>> {
+    use tokio::io::AsyncReadExt;
+    let mut up = Box::new(open_upload(c.clone(), target, false).await?);
+    let sent = async {
+        match source {
+            WriteSource::Bytes(b) => up.write(0, b.clone()).await,
+            WriteSource::File { path, .. } => {
+                let mut file = tokio::fs::File::open(path).await?;
+                let mut offset = 0u64;
+                loop {
+                    let mut buf = BytesMut::with_capacity(READ_BUF);
+                    while buf.len() < READ_BUF && file.read_buf(&mut buf).await? != 0 {}
+                    if buf.is_empty() {
+                        return Ok(());
+                    }
+                    let len = buf.len() as u64;
+                    up.write(offset, buf.freeze()).await?;
+                    offset += len;
                 }
-            });
+            }
         }
     }
-}
-
-async fn write_file(
-    c: &Arc<Conn>,
-    target: &str,
-    name: &str,
-    source: &WriteSource,
-) -> Result<Entry> {
-    let s = c.pick();
-    let existing = stat_opt(s, target).await?;
-    if existing.as_ref().is_some_and(|a| a.is_dir()) {
-        return Err(Error::IsADirectory);
-    }
-    let tmp = sibling(target, &temp_name());
-    let mut cleanup = TempCleanup {
-        conn: Some(c.clone()),
-        path: tmp.clone(),
-    };
-    let res = async {
-        // 기존 파일의 권한을 이어받습니다.
-        let attrs = FileAttributes {
-            permissions: existing
-                .as_ref()
-                .and_then(|a| a.permissions)
-                .map(|p| p & 0o7777),
-            ..FileAttributes::empty()
-        };
-        let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
-        let handle = s
-            .open(tmp.as_str(), flags, attrs)
-            .await
-            .map_err(map_sftp)?
-            .handle;
-        let up = match source {
-            WriteSource::Bytes(b) => upload(s, &handle, &b[..], c.write_chunk).await,
-            WriteSource::File { path, .. } => match tokio::fs::File::open(path).await {
-                Ok(f) => upload(s, &handle, f, c.write_chunk).await,
-                Err(e) => Err(Error::Io(e)),
-            },
-        };
-        let closed = s.close(handle).await.map_err(map_sftp);
-        up?;
-        closed?;
-        replace_into(c, s, &tmp, target, existing.is_some()).await
-    }
     .await;
-    if let Err(e) = res {
-        let _ = s.remove(tmp.as_str()).await;
-        cleanup.disarm();
+    if let Err(e) = sent {
+        up.abort().await;
         return Err(e);
     }
-    cleanup.disarm();
-    stat_entry(s, target, name).await
+    up.finish().await
 }
 
 // ---------- 스트리밍 업로드 ----------
@@ -966,55 +929,68 @@ struct SftpUpload {
     handle: Option<String>,
     tmp: String,
     target: String,
-    name: String,
     target_exists: bool,
     chunk: usize,
-    inflight: VecDeque<tokio::task::JoinHandle<Result<()>>>,
+    /// 이미 보낸 요청의 응답. 보낸 순서대로 기다립니다.
+    inflight: VecDeque<BoxFuture<'static, Result<()>>>,
 }
 
-async fn open_upload(
-    c: Arc<Conn>,
-    target: &str,
-    name: &str,
-    new_file: bool,
-) -> Result<Box<dyn UploadSession>> {
+/// 임시 파일을 엽니다. 기존 파일의 권한은 대상 확인과 열기를 동시에 보낸 뒤 핸들에 적용합니다.
+async fn open_upload(c: Arc<Conn>, target: &str, new_file: bool) -> Result<SftpUpload> {
     let idx = c.pick_index();
-    let s = &c.sessions[idx];
+    let mut up = SftpUpload {
+        chunk: c.write_chunk as usize,
+        idx,
+        handle: None,
+        tmp: String::new(),
+        target: target.to_owned(),
+        target_exists: false,
+        inflight: VecDeque::new(),
+        conn: c.clone(),
+    };
     // 새 파일이면 대상 확인 왕복을 생략합니다. 그사이 누가 만들었다면 posix-rename이 덮어쓰고,
     // 지원하지 않는 서버에서는 교체가 실패해 VFS가 전체 업로드로 다시 올립니다.
-    let existing = if new_file {
-        None
-    } else {
-        stat_opt(s, target).await?
-    };
-    if existing.as_ref().is_some_and(|a| a.is_dir()) {
-        return Err(Error::IsADirectory);
+    if new_file {
+        up.open_temp(None).await?;
+        return Ok(up);
     }
-    let tmp = sibling(target, &temp_name());
-    let attrs = FileAttributes {
-        permissions: existing
-            .as_ref()
-            .and_then(|a| a.permissions)
-            .map(|p| p & 0o7777),
-        ..FileAttributes::empty()
+    let s = &c.sessions[idx];
+    // 권한을 적용하지 못하는 서버에서는 대상을 먼저 확인하고 그 권한으로 엽니다.
+    if !c.fsetstat.load(Ordering::Relaxed) {
+        let existing = stat_opt(s, target).await?;
+        if existing.as_ref().is_some_and(|a| a.is_dir()) {
+            return Err(Error::IsADirectory);
+        }
+        up.target_exists = existing.is_some();
+        up.open_temp(existing.and_then(|a| a.permissions)).await?;
+        return Ok(up);
+    }
+    // 원래 권한을 적용하기 전에는 소유자만 읽을 수 있게 엽니다.
+    let (existing, opened) = futures::join!(stat_opt(s, target), up.open_temp(Some(0o600)));
+    let existing = match (existing, opened) {
+        (Ok(Some(a)), Ok(())) if a.is_dir() => Err(Error::IsADirectory),
+        (Ok(a), Ok(())) => Ok(a),
+        // 폴더 같은 대상 쪽 문제를 임시 파일 오류보다 먼저 알립니다.
+        (Ok(Some(a)), Err(_)) if a.is_dir() => Err(Error::IsADirectory),
+        (Err(e), _) | (_, Err(e)) => Err(e),
     };
-    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
-    let handle = s
-        .open(tmp.as_str(), flags, attrs)
-        .await
-        .map_err(map_sftp)?
-        .handle;
-    Ok(Box::new(SftpUpload {
-        chunk: c.write_chunk as usize,
-        conn: c,
-        idx,
-        handle: Some(handle),
-        tmp,
-        target: target.to_owned(),
-        name: name.to_owned(),
-        target_exists: existing.is_some(),
-        inflight: VecDeque::new(),
-    }))
+    let existing = match existing {
+        Ok(a) => a,
+        Err(e) => {
+            up.discard().await;
+            return Err(e);
+        }
+    };
+    up.target_exists = existing.is_some();
+    match existing.and_then(|a| a.permissions) {
+        Some(mode) => up.apply_mode(mode & 0o7777),
+        // 새 파일은 서버의 기본 권한으로 다시 엽니다.
+        None => {
+            up.discard_later();
+            up.open_temp(None).await?;
+        }
+    }
+    Ok(up)
 }
 
 impl SftpUpload {
@@ -1022,20 +998,93 @@ impl SftpUpload {
         &self.conn.sessions[self.idx]
     }
 
-    /// 진행 중인 쓰기가 `keep`개 이하가 될 때까지 결과를 거둡니다.
+    async fn open_temp(&mut self, permissions: Option<u32>) -> Result<()> {
+        // 응답을 받기 전에 취소되어도 지울 수 있게 이름을 먼저 기록합니다.
+        self.tmp = sibling(&self.target, &temp_name());
+        let attrs = FileAttributes {
+            permissions: permissions.map(|p| p & 0o7777),
+            ..FileAttributes::empty()
+        };
+        let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+        let opened = self.session().open(self.tmp.as_str(), flags, attrs).await;
+        self.handle = Some(opened.map_err(map_sftp)?.handle);
+        Ok(())
+    }
+
+    /// 요청을 지금 보내고 응답은 나중에 거둡니다. 요청은 처음 실행할 때 전송 대기열에 들어가므로
+    /// 보낸 순서가 유지됩니다.
+    fn send(&mut self, mut request: BoxFuture<'static, Result<()>>) {
+        self.inflight
+            .push_back(match (&mut request).now_or_never() {
+                Some(done) => futures::future::ready(done).boxed(),
+                None => request,
+            });
+    }
+
+    fn apply_mode(&mut self, mode: u32) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let (conn, idx) = (self.conn.clone(), self.idx);
+        let attrs = FileAttributes {
+            permissions: Some(mode),
+            ..FileAttributes::empty()
+        };
+        self.send(
+            async move {
+                let r = conn.sessions[idx].fsetstat(handle, attrs).await;
+                r.map(|_| ()).map_err(|e| {
+                    if matches!(e, SftpError::Status(_)) {
+                        tracing::debug!(error = %e, "열린 파일의 권한을 바꾸지 못하는 SFTP 서버입니다");
+                        conn.fsetstat.store(false, Ordering::Relaxed);
+                    }
+                    map_sftp(e)
+                })
+            }
+            .boxed(),
+        );
+    }
+
+    /// 지금 연 임시 파일의 정리 요청을 보내고 결과는 기다리지 않습니다.
+    fn discard_later(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let (conn, idx) = (self.conn.clone(), self.idx);
+        self.send(
+            async move {
+                let _ = conn.sessions[idx].close(handle).await;
+                Ok(())
+            }
+            .boxed(),
+        );
+        let (conn, tmp) = (self.conn.clone(), std::mem::take(&mut self.tmp));
+        self.send(
+            async move {
+                let _ = conn.sessions[idx].remove(tmp).await;
+                Ok(())
+            }
+            .boxed(),
+        );
+    }
+
+    /// 응답을 기다리는 요청이 `keep`개 이하가 될 때까지 결과를 거둡니다.
     async fn reap(&mut self, keep: usize) -> Result<()> {
-        while self.inflight.len() > keep {
-            let task = self.inflight.pop_front().expect("inflight");
-            task.await
-                .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        while self.inflight.len() > keep
+            && let Some(request) = self.inflight.pop_front()
+        {
+            request.await?;
         }
         Ok(())
     }
 
     /// 남은 쓰기를 기다리고 핸들과 임시 파일을 정리합니다.
     async fn discard(&mut self) {
-        while let Some(task) = self.inflight.pop_front() {
-            let _ = task.await;
+        while let Some(request) = self.inflight.pop_front() {
+            let _ = request.await;
+        }
+        if self.tmp.is_empty() {
+            return;
         }
         if let Some(h) = self.handle.take() {
             let _ = self.session().close(h).await;
@@ -1043,13 +1092,14 @@ impl SftpUpload {
         if let Err(e) = self.session().remove(self.tmp.as_str()).await {
             tracing::debug!(path = %self.tmp, error = %e, "취소된 업로드 임시 파일 정리 실패");
         }
+        self.tmp.clear();
     }
 }
 
 impl Drop for SftpUpload {
     /// 확정이나 중단 없이 버려지면 백그라운드에서 핸들과 임시 파일을 정리합니다.
     fn drop(&mut self) {
-        if self.handle.is_none() {
+        if self.tmp.is_empty() {
             return;
         }
         let (conn, idx) = (self.conn.clone(), self.idx);
@@ -1076,13 +1126,13 @@ impl UploadSession for SftpUpload {
             self.reap(MAX_INFLIGHT - 1).await?;
             let (conn, idx, handle, buf) =
                 (self.conn.clone(), self.idx, handle.clone(), piece.to_vec());
-            self.inflight.push_back(tokio::spawn(async move {
-                conn.sessions[idx]
-                    .write(handle, at, buf)
-                    .await
-                    .map(|_| ())
-                    .map_err(map_sftp)
-            }));
+            self.send(
+                async move {
+                    let r = conn.sessions[idx].write(handle, at, buf).await;
+                    r.map(|_| ()).map_err(map_sftp)
+                }
+                .boxed(),
+            );
             at += piece.len() as u64;
         }
         Ok(())
@@ -1092,11 +1142,21 @@ impl UploadSession for SftpUpload {
         self.reap(0).await
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<Entry> {
+    async fn finish(mut self: Box<Self>) -> Result<Option<Entry>> {
         let res = async {
-            self.reap(0).await?;
+            // 쓰기 응답을 기다리지 않고 닫기를 이어 보냅니다. 서버는 같은 핸들의 요청을 순서대로 처리하며,
+            // 모두 성공한 것을 확인한 뒤에만 대상을 바꿉니다.
             let handle = self.handle.take().ok_or(Error::Cancelled)?;
-            self.session().close(handle).await.map_err(map_sftp)?;
+            let conn = self.conn.clone();
+            let mut close = conn.sessions[self.idx].close(handle).boxed();
+            let closed = (&mut close).now_or_never();
+            let written = self.reap(0).await;
+            let closed = match closed {
+                Some(r) => r,
+                None => close.await,
+            };
+            written?;
+            closed.map_err(map_sftp)?;
             replace_into(
                 &self.conn,
                 self.session(),
@@ -1105,7 +1165,8 @@ impl UploadSession for SftpUpload {
                 self.target_exists,
             )
             .await?;
-            stat_entry(self.session(), &self.target, &self.name).await
+            self.tmp.clear();
+            Ok(None)
         }
         .await;
         if res.is_err() {
@@ -1117,48 +1178,6 @@ impl UploadSession for SftpUpload {
     async fn abort(mut self: Box<Self>) {
         self.discard().await;
     }
-}
-
-/// 로컬 원본을 청크로 읽어 여러 쓰기 요청을 겹쳐 보냅니다. 메모리에는 진행 중인 청크만 둡니다.
-async fn upload<R: AsyncRead + Unpin>(
-    s: &RawSftpSession,
-    handle: &str,
-    mut src: R,
-    chunk: u64,
-) -> Result<()> {
-    let chunk = chunk as usize;
-    let mut inflight = FuturesUnordered::new();
-    let (mut offset, mut eof) = (0u64, false);
-    loop {
-        while !eof && inflight.len() < MAX_INFLIGHT {
-            let mut buf = vec![0u8; chunk];
-            let n = fill(&mut src, &mut buf).await.map_err(Error::Io)?;
-            eof = n < chunk;
-            if n == 0 {
-                break;
-            }
-            buf.truncate(n);
-            inflight.push(s.write(handle, offset, buf));
-            offset += n as u64;
-        }
-        match inflight.next().await {
-            Some(r) => {
-                r.map_err(map_sftp)?;
-            }
-            None => return Ok(()),
-        }
-    }
-}
-
-async fn fill<R: AsyncRead + Unpin>(src: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match src.read(&mut buf[n..]).await? {
-            0 => break,
-            k => n += k,
-        }
-    }
-    Ok(n)
 }
 
 /// `posix-rename` 확장이 있으면 원자적으로 덮어쓰고, 없으면 대상을 지운 뒤 이름을 바꿉니다.

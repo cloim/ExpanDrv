@@ -389,7 +389,8 @@ async fn ftp_streaming_session_commits_and_aborts_cleanly() {
     s.write(700_000, Bytes::from(data[700_000..].to_vec()))
         .await
         .unwrap();
-    let e = s.finish().await.unwrap();
+    s.finish().await.unwrap();
+    let e = be.stat(&target).await.unwrap();
     assert_eq!(e.size, data.len() as u64);
     let got = be.read_range(&target, 0, data.len() as u64).await.unwrap();
     assert_eq!(&got[..], &data[..]);

@@ -347,7 +347,7 @@ impl Backend for WebDavBackend {
         }
     }
 
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         if path.is_root() {
             return Err(Error::IsADirectory);
         }
@@ -371,7 +371,7 @@ impl Backend for WebDavBackend {
         };
         let limit = IO_TIMEOUT + Duration::from_secs(size / MIN_UPLOAD_RATE);
         check(send(rb, limit).await?, Op::Put)?;
-        self.stat(path).await
+        Ok(None)
     }
 
     async fn begin_upload(
@@ -394,8 +394,6 @@ impl Backend for WebDavBackend {
         let rb = rb.body(reqwest::Body::wrap_stream(body));
         let task = tokio::spawn(async move { rb.send().await.map_err(map_reqwest) });
         Ok(Box::new(DavUpload {
-            backend: self.clone(),
-            path: path.clone(),
             tx: Some(tx),
             task: Some(task),
             sent: 0,
@@ -553,8 +551,6 @@ fn split_self(
 
 /// 본문을 채널로 흘려보내는 PUT 요청. 응답은 본문이 끝난 뒤 `finish`에서 확인합니다.
 struct DavUpload {
-    backend: WebDavBackend,
-    path: RemotePath,
     tx: Option<mpsc::Sender<std::io::Result<Bytes>>>,
     task: Option<tokio::task::JoinHandle<Result<Response>>>,
     sent: u64,
@@ -618,7 +614,7 @@ impl UploadSession for DavUpload {
         }
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<Entry> {
+    async fn finish(mut self: Box<Self>) -> Result<Option<Entry>> {
         if let Some(n) = self.expected
             && n != self.sent
         {
@@ -636,7 +632,7 @@ impl UploadSession for DavUpload {
             Err(_) => return Err(Error::Timeout),
         };
         check(resp, Op::Put)?;
-        self.backend.stat(&self.path).await
+        Ok(None)
     }
 
     async fn abort(mut self: Box<Self>) {

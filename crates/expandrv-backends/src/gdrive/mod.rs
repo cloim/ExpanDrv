@@ -32,8 +32,8 @@ const MIB: usize = 1 << 20;
 const API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
-const FILE_FIELDS: &str =
-    "id,name,mimeType,size,modifiedTime,createdTime,md5Checksum,version,capabilities(canEdit)";
+const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime,createdTime,md5Checksum,version,trashed,parents,\
+     capabilities(canEdit)";
 /// 이 크기 이하는 메타데이터와 내용을 한 요청(multipart)으로 올립니다.
 const MULTIPART_MAX: usize = 5 * MIB;
 /// 재개 가능 업로드 조각 크기. 256KiB의 배수여야 합니다.
@@ -42,6 +42,8 @@ const PAGE_SIZE: &str = "1000";
 const MAX_RETRIES: u32 = 4;
 /// 만료 직전 토큰을 쓰지 않도록 미리 갱신합니다.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
+/// 방금 확인한 파일 ID로 바로 올릴 수 있는 시간. 프로그램이 파일을 열어 저장하는 동안의 재조회를 줄입니다.
+const RECENT_TTL: Duration = Duration::from_secs(3);
 
 /// API 주소. 테스트에서 로컬 서버로 바꿉니다.
 #[derive(Debug, Clone)]
@@ -76,6 +78,8 @@ struct Inner {
     root_id: String,
     /// 폴더 경로 → 폴더 ID. 루트는 넣지 않습니다.
     dirs: Mutex<HashMap<RemotePath, String>>,
+    /// 방금 확인한 파일과 그 부모 폴더 ID
+    recent: Mutex<HashMap<RemotePath, (DriveFile, String, Instant)>>,
 }
 
 /// Drive 파일 리소스에서 쓰는 필드
@@ -97,6 +101,10 @@ pub(crate) struct DriveFile {
     pub md5_checksum: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
+    trashed: Option<bool>,
+    #[serde(default)]
+    parents: Option<Vec<String>>,
     #[serde(default)]
     pub capabilities: Option<FileCapabilities>,
 }
@@ -376,6 +384,7 @@ impl GoogleDriveBackend {
                 shared_drive,
                 root_id,
                 dirs: Mutex::new(HashMap::new()),
+                recent: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -578,8 +587,22 @@ impl GoogleDriveBackend {
         }
     }
 
-    /// `path`와 그 하위 경로의 폴더 ID를 잊습니다.
+    fn remember_recent(&self, path: &RemotePath, f: &DriveFile, parent_id: &str) {
+        let mut recent = self.inner.recent.lock().unwrap();
+        recent.retain(|_, (_, _, at)| at.elapsed() < RECENT_TTL);
+        if !f.is_folder() && f.entry().is_some() {
+            let now = Instant::now();
+            recent.insert(path.clone(), (f.clone(), parent_id.to_owned(), now));
+        }
+    }
+
+    /// `path`와 그 하위 경로의 폴더와 파일 ID를 잊습니다.
     fn forget(&self, path: &RemotePath) {
+        self.inner
+            .recent
+            .lock()
+            .unwrap()
+            .retain(|p, _| !p.starts_with(path));
         self.inner
             .dirs
             .lock()
@@ -636,6 +659,7 @@ impl GoogleDriveBackend {
     async fn visible(&self, path: &RemotePath) -> Result<(DriveFile, String, Entry)> {
         let (f, pid) = self.node(path).await?.ok_or(Error::NotFound)?;
         let entry = f.entry().ok_or(Error::NotFound)?;
+        self.remember_recent(path, &f, &pid);
         if f.is_folder() {
             self.remember_dir(path, &f.id);
         }
@@ -662,12 +686,10 @@ impl GoogleDriveBackend {
     /// 새 파일이면 `parents`와 이름을, 기존 파일이면 빈 메타데이터를 보냅니다.
     fn upload_target(
         &self,
-        existing: Option<&DriveFile>,
-        parent_id: &str,
-        name: &str,
+        target: &UploadTarget,
         params: &[(&str, &str)],
     ) -> Result<(reqwest::Method, Url, serde_json::Value)> {
-        Ok(match existing {
+        Ok(match &target.existing {
             Some(f) => (
                 reqwest::Method::PATCH,
                 self.upload_url(&format!("files/{}", f.id), params)?,
@@ -676,44 +698,78 @@ impl GoogleDriveBackend {
             None => (
                 reqwest::Method::POST,
                 self.upload_url("files", params)?,
-                serde_json::json!({ "name": name, "parents": [parent_id] }),
+                serde_json::json!({ "name": target.name, "parents": [target.parent_id] }),
             ),
         })
     }
 
-    /// 대상 파일을 찾고 폴더면 거부합니다.
-    async fn upload_parent(
-        &self,
-        path: &RemotePath,
-        known_new: bool,
-    ) -> Result<(String, String, Option<DriveFile>)> {
+    /// 대상 파일을 찾고 폴더면 거부합니다. 방금 확인한 파일이면 다시 찾지 않습니다.
+    async fn upload_parent(&self, path: &RemotePath, known_new: bool) -> Result<UploadTarget> {
         let (Some(parent), Some(name)) = (path.parent(), path.name()) else {
             return Err(Error::IsADirectory);
         };
-        let pid = self.dir_id(&parent).await?;
+        let recent = self.inner.recent.lock().unwrap().get(path).cloned();
+        if let Some((f, parent_id, at)) = recent
+            && !known_new
+            && at.elapsed() < RECENT_TTL
+        {
+            return Ok(UploadTarget {
+                parent_id,
+                name: name.to_owned(),
+                existing: Some(f),
+                recent: true,
+            });
+        }
+        let parent_id = self.dir_id(&parent).await?;
         // 숨긴 Workspace 파일은 내용으로 덮어쓰지 않고 같은 이름의 새 파일을 만듭니다.
         let existing = if known_new {
             None
         } else {
-            self.lookup(&pid, name)
+            self.lookup(&parent_id, name)
                 .await?
                 .filter(|f| f.entry().is_some())
         };
         if existing.as_ref().is_some_and(DriveFile::is_folder) {
             return Err(Error::IsADirectory);
         }
-        Ok((pid, name.to_owned(), existing))
+        Ok(UploadTarget {
+            parent_id,
+            name: name.to_owned(),
+            existing,
+            recent: false,
+        })
     }
 
-    async fn upload_multipart(
+    /// 올린 결과를 확인합니다. 다시 찾지 않고 올렸는데 그사이 다른 곳에서 지우거나 옮긴 파일이었으면
+    /// `None`이며, 새로 찾아 다시 올려야 합니다.
+    fn uploaded(
         &self,
-        existing: Option<&DriveFile>,
-        pid: &str,
-        name: &str,
-        data: Bytes,
-    ) -> Result<DriveFile> {
+        path: &RemotePath,
+        target: &UploadTarget,
+        result: Result<DriveFile>,
+    ) -> Result<Option<Entry>> {
+        let moved = match (&result, &target.existing) {
+            (Ok(now), Some(before)) if target.recent => {
+                now.trashed == Some(true)
+                    || now.name != before.name
+                    || now.parents != before.parents
+            }
+            (Err(Error::NotFound), _) => target.recent,
+            _ => false,
+        };
+        if moved {
+            tracing::debug!(%path, "올리는 동안 원격 파일이 옮겨져 다시 찾습니다");
+            self.forget(path);
+            return Ok(None);
+        }
+        let file = result?;
+        self.remember_recent(path, &file, &target.parent_id);
+        self.remember_file(path, &file).map(Some)
+    }
+
+    async fn upload_multipart(&self, target: &UploadTarget, data: Bytes) -> Result<DriveFile> {
         let params = [("uploadType", "multipart"), ("fields", FILE_FIELDS)];
-        let (method, url, meta) = self.upload_target(existing, pid, name, &params)?;
+        let (method, url, meta) = self.upload_target(target, &params)?;
         let boundary = format!("expandrv-{}", oauth::random_token(18)?);
         let mut body = BytesMut::with_capacity(data.len() + 512);
         body.extend_from_slice(
@@ -743,16 +799,35 @@ impl GoogleDriveBackend {
         parse_json(resp).await
     }
 
+    async fn upload_all(&self, target: &UploadTarget, source: &WriteSource) -> Result<DriveFile> {
+        if let WriteSource::Bytes(b) = source
+            && b.len() <= MULTIPART_MAX
+        {
+            return self.upload_multipart(target, b.clone()).await;
+        }
+        let size = source.len();
+        let session = self.start_session(target, Some(size)).await?;
+        let body = match source {
+            WriteSource::Bytes(b) => Body::from(b.clone()),
+            WriteSource::File { path: src, .. } => {
+                use tokio::io::AsyncReadExt;
+                let file = tokio::fs::File::open(src).await?;
+                Body::wrap_stream(tokio_util::io::ReaderStream::new(file.take(size)))
+            }
+        };
+        let rb = self
+            .inner
+            .http
+            .put(session)
+            .header(CONTENT_LENGTH, size)
+            .body(body);
+        parse_json(self.exec_once(rb, &[]).await?).await
+    }
+
     /// 재개 가능 업로드 세션을 열고 세션 주소를 돌려줍니다.
-    async fn start_session(
-        &self,
-        existing: Option<&DriveFile>,
-        pid: &str,
-        name: &str,
-        size: Option<u64>,
-    ) -> Result<Url> {
+    async fn start_session(&self, target: &UploadTarget, size: Option<u64>) -> Result<Url> {
         let params = [("uploadType", "resumable"), ("fields", FILE_FIELDS)];
-        let (method, url, meta) = self.upload_target(existing, pid, name, &params)?;
+        let (method, url, meta) = self.upload_target(target, &params)?;
         let meta = json_body(&meta);
         let resp = self
             .exec(
@@ -979,36 +1054,15 @@ impl Backend for GoogleDriveBackend {
         }
     }
 
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
-        let (pid, name, existing) = self.upload_parent(path, false).await?;
-        let file = match source {
-            WriteSource::Bytes(b) if b.len() <= MULTIPART_MAX => {
-                self.upload_multipart(existing.as_ref(), &pid, &name, b)
-                    .await?
-            }
-            source => {
-                let size = source.len();
-                let session = self
-                    .start_session(existing.as_ref(), &pid, &name, Some(size))
-                    .await?;
-                let body = match source {
-                    WriteSource::Bytes(b) => Body::from(b),
-                    WriteSource::File { path: src, .. } => {
-                        use tokio::io::AsyncReadExt;
-                        let file = tokio::fs::File::open(&src).await?;
-                        Body::wrap_stream(tokio_util::io::ReaderStream::new(file.take(size)))
-                    }
-                };
-                let rb = self
-                    .inner
-                    .http
-                    .put(session)
-                    .header(CONTENT_LENGTH, size)
-                    .body(body);
-                parse_json(self.exec_once(rb, &[]).await?).await?
-            }
-        };
-        self.remember_file(path, &file)
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
+        let target = self.upload_parent(path, false).await?;
+        let result = self.upload_all(&target, &source).await;
+        if let Some(entry) = self.uploaded(path, &target, result)? {
+            return Ok(Some(entry));
+        }
+        let target = self.upload_parent(path, false).await?;
+        let result = self.upload_all(&target, &source).await;
+        self.uploaded(path, &target, result)
     }
 
     async fn begin_upload(
@@ -1016,14 +1070,13 @@ impl Backend for GoogleDriveBackend {
         path: &RemotePath,
         hint: UploadHint,
     ) -> Result<Box<dyn UploadSession>> {
-        let (pid, name, existing) = self.upload_parent(path, hint.new_file).await?;
-        let session = self
-            .start_session(existing.as_ref(), &pid, &name, hint.size)
-            .await?;
+        let target = self.upload_parent(path, hint.new_file).await?;
         Ok(Box::new(DriveUpload {
             backend: self.clone(),
             path: path.clone(),
-            session,
+            target,
+            size: hint.size,
+            session: None,
             buf: BytesMut::new(),
             sent: 0,
         }))
@@ -1173,11 +1226,24 @@ impl Backend for GoogleDriveBackend {
     }
 }
 
+/// 올릴 대상
+struct UploadTarget {
+    parent_id: String,
+    name: String,
+    existing: Option<DriveFile>,
+    /// `existing`을 다시 조회하지 않고 방금 확인한 값으로 썼는지 여부
+    recent: bool,
+}
+
 /// 재개 가능 업로드 세션. 순차 쓰기만 받고 8MiB 조각을 모아 보냅니다.
 struct DriveUpload {
     backend: GoogleDriveBackend,
     path: RemotePath,
-    session: Url,
+    target: UploadTarget,
+    /// 열 때 알려 준 전체 크기
+    size: Option<u64>,
+    /// 첫 조각을 보낼 때 엽니다. 작은 파일은 세션 없이 한 요청으로 확정합니다.
+    session: Option<Url>,
     buf: BytesMut,
     /// 서버가 받은 바이트 수
     sent: u64,
@@ -1186,6 +1252,16 @@ struct DriveUpload {
 impl DriveUpload {
     /// 조각 하나를 보냅니다. `total`이 있으면 마지막 조각입니다.
     async fn put(&mut self, data: Bytes, total: Option<u64>) -> Result<Response> {
+        let session = match &self.session {
+            Some(url) => url.clone(),
+            None => {
+                let url = self
+                    .backend
+                    .start_session(&self.target, total.or(self.size))
+                    .await?;
+                self.session.insert(url).clone()
+            }
+        };
         let len = data.len() as u64;
         let total_text = total.map_or("*".to_owned(), |t| t.to_string());
         let range = if len == 0 {
@@ -1197,7 +1273,7 @@ impl DriveUpload {
             .backend
             .inner
             .http
-            .put(self.session.clone())
+            .put(session)
             .header(CONTENT_LENGTH, len)
             .header(CONTENT_RANGE, range)
             .body(data);
@@ -1228,6 +1304,18 @@ impl DriveUpload {
         self.sent += len;
         Ok(resp)
     }
+
+    /// 마지막 조각을 보내 세션을 확정합니다.
+    async fn commit(&mut self, rest: Bytes) -> Result<DriveFile> {
+        let total = self.sent + rest.len() as u64;
+        let resp = self.put(rest, Some(total)).await?;
+        if resp.status() == StatusCode::PERMANENT_REDIRECT {
+            return Err(Error::Protocol(
+                "Google Drive가 업로드를 확정하지 않았습니다".into(),
+            ));
+        }
+        parse_json(resp).await
+    }
 }
 
 #[async_trait]
@@ -1249,22 +1337,28 @@ impl UploadSession for DriveUpload {
         Ok(())
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<Entry> {
+    async fn finish(mut self: Box<Self>) -> Result<Option<Entry>> {
         let rest = std::mem::take(&mut self.buf).freeze();
-        let total = self.sent + rest.len() as u64;
-        let resp = self.put(rest, Some(total)).await?;
-        if resp.status() == StatusCode::PERMANENT_REDIRECT {
-            return Err(Error::Protocol(
-                "Google Drive가 업로드를 확정하지 않았습니다".into(),
-            ));
+        let result = if self.session.is_none() && rest.len() <= MULTIPART_MAX {
+            self.backend.upload_multipart(&self.target, rest).await
+        } else {
+            self.commit(rest).await
+        };
+        match self.backend.uploaded(&self.path, &self.target, result)? {
+            Some(entry) => Ok(Some(entry)),
+            // VFS가 보관한 전체 내용으로 다시 올립니다.
+            None => Err(Error::Protocol(
+                "올리는 동안 원격 파일이 옮겨졌습니다".into(),
+            )),
         }
-        let file: DriveFile = parse_json(resp).await?;
-        self.backend.remember_file(&self.path, &file)
     }
 
     async fn abort(self: Box<Self>) {
         // 세션을 취소합니다(성공하면 499). 실패해도 세션은 일주일 뒤 만료됩니다.
-        let rb = self.backend.inner.http.delete(self.session.clone());
+        let Some(session) = self.session else {
+            return;
+        };
+        let rb = self.backend.inner.http.delete(session);
         if let Err(e) = rb.send().await {
             tracing::debug!(error = %net_err(e), "Google Drive 업로드 세션 취소 실패");
         }

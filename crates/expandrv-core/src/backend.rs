@@ -79,8 +79,8 @@ pub trait UploadSession: Send {
     /// 지금까지 보낸 데이터가 원격에 수락될 때까지 기다립니다(FlushFileBuffers 대응).
     async fn flush(&mut self) -> Result<()>;
 
-    /// 대상 경로에 확정하고 최종 항목을 돌려줍니다.
-    async fn finish(self: Box<Self>) -> Result<Entry>;
+    /// 대상 경로에 확정합니다. 확정 응답에 속성이 없으면 다시 조회하지 않고 `None`을 돌려줍니다.
+    async fn finish(self: Box<Self>) -> Result<Option<Entry>>;
 
     async fn abort(self: Box<Self>);
 }
@@ -141,7 +141,7 @@ impl Default for Capabilities {
 /// 구현 규칙:
 /// - 없는 항목은 [`Error::NotFound`], 인증 실패는 [`Error::Auth`]로 돌려줍니다.
 /// - `read_range`는 EOF에서 요청보다 짧은 데이터를 돌려줄 수 있고, 오프셋이 EOF 이상이면 빈 값입니다.
-/// - `write`는 없으면 만들고 있으면 덮어씁니다. 부모 디렉터리는 이미 있다고 가정합니다.
+/// - `put`은 없으면 만들고 있으면 덮어씁니다. 부모 디렉터리는 이미 있다고 가정합니다.
 /// - `rename`에서 `replace == false`이고 대상이 있으면 [`Error::AlreadyExists`]입니다.
 /// - `delete`의 디렉터리 삭제는 빈 디렉터리만 대상으로 합니다.
 #[async_trait::async_trait]
@@ -169,7 +169,16 @@ pub trait Backend: Send + Sync + 'static {
 
     async fn read_range(&self, path: &RemotePath, offset: u64, len: u64) -> Result<Bytes>;
 
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry>;
+    /// 파일을 올립니다. 확정 응답에 속성이 없으면 다시 조회하지 않고 `None`을 돌려줍니다.
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>>;
+
+    /// 파일을 올리고 확정된 항목을 돌려줍니다.
+    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+        match self.put(path, source).await? {
+            Some(e) => Ok(e),
+            None => self.stat(path).await,
+        }
+    }
 
     /// 스트리밍 업로드 세션을 엽니다. `streaming_upload` 능력이 없는 백엔드는 지원하지 않습니다.
     async fn begin_upload(

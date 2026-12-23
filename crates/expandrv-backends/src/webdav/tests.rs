@@ -485,7 +485,8 @@ async fn streaming_put_with_size_hint_sends_content_length() {
     s.write(100_000, Bytes::from(vec![2u8; 200_000]))
         .await
         .unwrap();
-    let e = s.finish().await.unwrap();
+    assert!(s.finish().await.unwrap().is_none());
+    let e = be.stat(&p("/s.bin")).await.unwrap();
     assert_eq!((e.name.as_str(), e.size), ("s.bin", 300_000));
     let reqs = h.await.unwrap();
     let put = reqs[1].to_ascii_lowercase();
@@ -513,8 +514,8 @@ async fn streaming_put_without_size_hint_uses_chunked_body() {
         s.write(0, Bytes::from_static(b"x")).await,
         Err(Error::Unsupported(_))
     ));
-    let e = s.finish().await.unwrap();
-    assert_eq!(e.size, 7);
+    assert!(s.finish().await.unwrap().is_none());
+    assert_eq!(be.stat(&p("/c.bin")).await.unwrap().size, 7);
     let reqs = h.await.unwrap();
     let put = reqs[1].to_ascii_lowercase();
     assert!(put.contains("transfer-encoding: chunked"), "{put}");

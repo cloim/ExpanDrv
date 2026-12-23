@@ -301,16 +301,20 @@ async fn webdav_streaming_session_roundtrip() {
                 .unwrap();
             off += chunk.len();
         }
-        let e = match s.finish().await {
-            Ok(e) => e,
+        match s.finish().await {
+            Ok(_) => {}
             // chunked 전송을 받지 않는 서버는 오류로 알려 주고 VFS가 전체 업로드로 전환합니다.
             Err(err) if hint.is_none() => {
                 eprintln!("서버가 chunked PUT을 거부했습니다: {err}");
                 continue;
             }
             Err(err) => panic!("{name}: {err}"),
-        };
-        assert_eq!(e.size, data.len() as u64, "{name}");
+        }
+        assert_eq!(
+            be.stat(&target).await.unwrap().size,
+            data.len() as u64,
+            "{name}"
+        );
         let got = be.read_range(&target, 0, data.len() as u64).await.unwrap();
         assert_eq!(&got[..], &data[..], "{name}");
         be.delete(&target, EntryKind::File).await.unwrap();

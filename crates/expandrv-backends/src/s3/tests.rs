@@ -361,7 +361,8 @@ mod minio {
         s.write(100_000, Bytes::from(small[100_000..].to_vec()))
             .await
             .unwrap();
-        assert_eq!(s.finish().await.unwrap().size, 300_000);
+        assert!(s.finish().await.unwrap().is_none());
+        assert_eq!(be.stat(&p("/small.bin")).await.unwrap().size, 300_000);
         assert_eq!(
             &be.read_range(&p("/small.bin"), 0, 300_000).await.unwrap()[..],
             &small[..]
@@ -381,7 +382,8 @@ mod minio {
             off += chunk.len();
         }
         s.flush().await.unwrap();
-        let e = s.finish().await.unwrap();
+        s.finish().await.unwrap();
+        let e = be.stat(&p("/big.bin")).await.unwrap();
         assert_eq!(e.size, big.len() as u64);
         let got = be
             .read_range(&p("/big.bin"), (8 << 20) - 10, 40)
