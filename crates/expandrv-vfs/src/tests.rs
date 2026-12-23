@@ -10,12 +10,25 @@ mod performance;
 struct TestBackend {
     inner: LocalBackend,
     write_delay: Mutex<Duration>,
+    /// 켜 둔 동안 전체 업로드가 원격에 쓰기 직전 또는 쓴 직후에 멈춥니다.
+    hold_write: AtomicBool,
+    hold_reply: AtomicBool,
+    /// SFTP처럼 확정 응답에 속성을 주지 않습니다.
+    unconfirmed: Arc<AtomicBool>,
+    /// 켜 둔 동안 단일 항목 조회가 응답하지 않습니다.
+    hold_stat: AtomicBool,
     metadata_delay: Mutex<Duration>,
     metadata_calls: AtomicUsize,
     case_sensitive: AtomicBool,
     metadata_epoch: AtomicU64,
     offline: AtomicBool,
+    /// 로그인이 만료된 서버처럼 조회를 거부합니다.
+    reject_auth: AtomicBool,
     fail_writes: AtomicU32,
+    /// 다음 단일 항목 조회 몇 번을 일시 오류로 실패시킵니다.
+    fail_stats: AtomicU32,
+    /// 버전 표식을 주지 않는 서버처럼 동작합니다.
+    hide_etag: AtomicBool,
     /// 다음 읽기 몇 번을 일시 오류로 실패시킵니다.
     fail_reads: AtomicU32,
     /// 성공한 읽기가 이 횟수에 이르면 이후 읽기를 모두 일시 오류로 실패시킵니다.
@@ -53,6 +66,12 @@ fn transfer_time(bps: &AtomicU64, len: u64) -> Duration {
     }
 }
 
+async fn held(hold: &AtomicBool) {
+    while hold.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// 실패 주입과 계수를 더한 시험용 세션
 struct TestUpload {
     inner: Box<dyn UploadSession>,
@@ -60,6 +79,7 @@ struct TestUpload {
     fail: Arc<AtomicU32>,
     rtt: Duration,
     bps: Arc<AtomicU64>,
+    unconfirmed: Arc<AtomicBool>,
     /// 아직 기다리지 않은 전송 시간. 짧은 대기를 모아 타이머 해상도 왜곡을 줄입니다.
     debt: Duration,
 }
@@ -84,10 +104,11 @@ impl UploadSession for TestUpload {
     async fn flush(&mut self) -> Result<()> {
         self.inner.flush().await
     }
-    async fn finish(self: Box<Self>) -> Result<Entry> {
+    async fn finish(self: Box<Self>) -> Result<Option<Entry>> {
         // SFTP 기준 닫기, 교체, 조회 왕복 3회와 남은 전송 시간
         tokio::time::sleep(self.rtt * 3 + self.debt).await;
-        self.inner.finish().await
+        let entry = self.inner.finish().await?;
+        Ok(entry.filter(|_| !self.unconfirmed.load(Ordering::SeqCst)))
     }
     async fn abort(self: Box<Self>) {
         self.inner.abort().await;
@@ -96,7 +117,9 @@ impl UploadSession for TestUpload {
 
 impl TestBackend {
     fn check(&self) -> Result<()> {
-        if self.offline.load(Ordering::SeqCst) {
+        if self.reject_auth.load(Ordering::SeqCst) {
+            Err(Error::Auth("expired".into()))
+        } else if self.offline.load(Ordering::SeqCst) {
             Err(Error::Network("offline".into()))
         } else {
             Ok(())
@@ -125,8 +148,20 @@ impl Backend for TestBackend {
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
         let delay = *self.metadata_delay.lock();
         tokio::time::sleep(delay).await;
+        held(&self.hold_stat).await;
         self.check()?;
-        self.inner.stat(path).await
+        if self
+            .fail_stats
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Error::Network("injected stat".into()));
+        }
+        let mut entry = self.inner.stat(path).await?;
+        if self.hide_etag.load(Ordering::SeqCst) {
+            entry.etag = None;
+        }
+        Ok(entry)
     }
     async fn list(&self, path: &RemotePath) -> Result<Vec<Entry>> {
         let _connection = self.connections.acquire().await.unwrap();
@@ -163,7 +198,7 @@ impl Backend for TestBackend {
         self.read_bytes.fetch_add(len as usize, Ordering::SeqCst);
         self.inner.read_range(path, offset, len).await
     }
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         let _connection = self.connections.acquire().await.unwrap();
         self.started_writes.fetch_add(1, Ordering::SeqCst);
         self.check()?;
@@ -180,7 +215,10 @@ impl Backend for TestBackend {
         // SFTP 기준 대상 확인, 열기, 닫기, 교체, 조회 왕복 5회에 본문 전송 시간을 더합니다.
         let rtt = *self.net_rtt.lock();
         tokio::time::sleep(rtt * 5 + transfer_time(&self.net_bps, source.len())).await;
-        self.inner.write(path, source).await
+        held(&self.hold_write).await;
+        let written = self.inner.put(path, source).await;
+        held(&self.hold_reply).await;
+        Ok(written?.filter(|_| !self.unconfirmed.load(Ordering::SeqCst)))
     }
     async fn begin_upload(
         &self,
@@ -199,6 +237,7 @@ impl Backend for TestBackend {
             fail: self.fail_session_writes.clone(),
             rtt,
             bps: self.net_bps.clone(),
+            unconfirmed: self.unconfirmed.clone(),
             debt: Duration::ZERO,
         }))
     }
@@ -236,12 +275,19 @@ fn fixture_with(tune: impl FnOnce(&mut VfsOptions)) -> Fixture {
     let backend = Arc::new(TestBackend {
         inner: LocalBackend::new(root.path()).unwrap(),
         write_delay: Mutex::new(Duration::ZERO),
+        hold_write: AtomicBool::new(false),
+        hold_reply: AtomicBool::new(false),
+        unconfirmed: Arc::new(AtomicBool::new(false)),
+        hold_stat: AtomicBool::new(false),
         metadata_delay: Mutex::new(Duration::ZERO),
         metadata_calls: AtomicUsize::new(0),
         case_sensitive: AtomicBool::new(false),
         metadata_epoch: AtomicU64::new(0),
         offline: AtomicBool::new(false),
+        reject_auth: AtomicBool::new(false),
         fail_writes: AtomicU32::new(0),
+        fail_stats: AtomicU32::new(0),
+        hide_etag: AtomicBool::new(false),
         reads: AtomicUsize::new(0),
         read_bytes: AtomicUsize::new(0),
         sequential: AtomicBool::new(false),
@@ -502,7 +548,8 @@ fn upload_counts_separate_active_waiting_and_failed() {
     // 첫 시도가 실패하면 다시 시도할 때까지 실패로 보입니다.
     wait_until(|| f.vfs.upload_counts().failed == 1);
     sync(&f);
-    assert_eq!(f.vfs.upload_counts(), UploadCounts::default());
+    // 업로드를 마무리하는 동안에는 직전 집계가 보일 수 있습니다.
+    wait_until(|| f.vfs.upload_counts() == UploadCounts::default());
 }
 
 /// 캐시 관리자가 같은 파일의 쓰기를 여러 스레드로 동시에 내보내도, 조각이 확정보다 늦게 도착해
@@ -537,6 +584,122 @@ fn through_concurrent_writes_keep_chunk_and_commit_order() {
             assert_eq!(f.vfs.pending_uploads(), 0);
         }
     }
+}
+
+/// 확정 응답에 속성을 주지 않는 서버에 `/a.txt`를 저장하고, 뒤에서 하는 속성 확인을 붙잡아 둡니다.
+/// 원격의 수정 시각은 임시 속성과 구분되는 값으로 바꿉니다.
+fn saved_with_held_confirm() -> (Fixture, SystemTime) {
+    let f = through();
+    f.backend.unconfirmed.store(true, Ordering::SeqCst);
+    f.vfs.list(&p("/")).unwrap();
+    let h = f.vfs.create(&p("/a.txt"), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, b"saved", false, false).unwrap();
+    f.backend.hold_stat.store(true, Ordering::SeqCst);
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    assert_eq!(remote(&f, "a.txt"), b"saved");
+    assert_eq!(f.vfs.pending_uploads(), 0);
+    let at = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    set_remote_mtime(&f, "a.txt", at);
+    (f, at)
+}
+
+fn set_remote_mtime(f: &Fixture, name: &str, at: SystemTime) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(f.root.path().join(name))
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+#[test]
+fn close_returns_before_confirm_and_readers_wait_for_real_attributes() {
+    let (f, at) = saved_with_held_confirm();
+    // 변경 확인은 임시 속성과 원격의 차이를 다른 곳의 변경으로 알리지 않습니다.
+    assert!(f.vfs.poll_changes().is_empty());
+    std::thread::scope(|s| {
+        let stat = s.spawn(|| f.vfs.stat(&p("/A.txt")).unwrap().1);
+        let list = s.spawn(|| f.vfs.list(&p("/")).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!stat.is_finished() && !list.is_finished());
+        f.backend.hold_stat.store(false, Ordering::SeqCst);
+        assert_eq!(stat.join().unwrap().modified, Some(at));
+        assert_eq!(list.join().unwrap()[0].modified, Some(at));
+    });
+    assert!(f.vfs.poll_changes().is_empty());
+}
+
+#[test]
+fn failed_confirm_is_retried_by_next_lookup() {
+    let (f, at) = saved_with_held_confirm();
+    f.backend.fail_stats.store(1, Ordering::SeqCst);
+    f.backend.hold_stat.store(false, Ordering::SeqCst);
+    wait_until(|| f.vfs.s.confirms.lock().is_empty());
+    // 일시 오류 뒤의 원격 확인 대기를 끝냅니다.
+    *f.vfs.s.offline_until.lock() = None;
+    assert_eq!(f.vfs.stat(&p("/a.txt")).unwrap().1.modified, Some(at));
+}
+
+#[test]
+fn rename_right_after_save_keeps_confirmed_attributes() {
+    let (f, at) = saved_with_held_confirm();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let h = f.vfs.open(&p("/a.txt")).unwrap();
+            f.vfs.rename(&h, &p("/b.txt"), false).unwrap();
+            f.vfs.cleanup(&h, false).unwrap();
+            f.vfs.close(&h);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        f.backend.hold_stat.store(false, Ordering::SeqCst);
+    });
+    assert_eq!(remote_names(&f), ["b.txt"]);
+    assert_eq!(f.vfs.stat(&p("/b.txt")).unwrap().1.modified, Some(at));
+    assert!(matches!(f.vfs.stat(&p("/a.txt")), Err(Error::NotFound)));
+}
+
+#[test]
+fn editing_during_confirm_keeps_edits_and_real_base_version() {
+    let f = through();
+    f.backend.unconfirmed.store(true, Ordering::SeqCst);
+    let h = f.vfs.create(&p("/a.txt"), EntryKind::File).unwrap();
+    f.vfs.set_size(&h, 5, false).unwrap();
+    f.backend.hold_stat.store(true, Ordering::SeqCst);
+    f.vfs.write(&h, 0, b"first", false, false).unwrap();
+    assert_eq!(remote(&f, "a.txt"), b"first");
+    f.vfs.write(&h, 0, b" and more", true, false).unwrap();
+    let real = f._rt.block_on(f.backend.inner.stat(&p("/a.txt"))).unwrap();
+    f.backend.hold_stat.store(false, Ordering::SeqCst);
+    wait_until(|| f.vfs.s.confirms.lock().is_empty());
+    {
+        let st = h.node.state.lock();
+        assert!(st.dirty);
+        assert_eq!(st.entry.size, 14);
+        assert_eq!(st.base_etag, Some(version(&real)));
+    }
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    assert_eq!(remote(&f, "a.txt"), b"first and more");
+    assert_eq!(f.vfs.stat(&p("/a.txt")).unwrap().1.size, 14);
+}
+
+#[test]
+fn save_in_listed_folder_needs_no_extra_lookups() {
+    let f = through();
+    f.backend.unconfirmed.store(true, Ordering::SeqCst);
+    std::fs::create_dir(f.root.path().join("d")).unwrap();
+    f.vfs.list(&p("/d")).unwrap();
+    let calls = f.backend.metadata_calls.load(Ordering::SeqCst);
+    let h = f.vfs.create(&p("/d/new.txt"), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, b"new", false, false).unwrap();
+    // 수정 시각을 정한 저장은 서버에 다시 묻지 않습니다.
+    let at = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    f.vfs.set_mtime(&h, at).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    assert_eq!(f.vfs.stat(&p("/d/new.txt")).unwrap().1.modified, Some(at));
+    assert_eq!(f.backend.metadata_calls.load(Ordering::SeqCst), calls);
 }
 
 #[test]
@@ -1146,6 +1309,7 @@ fn journaled() -> Fixture {
 /// 업로드가 계속 실패하는 상태에서 파일을 바꾸고 정리까지 마칩니다.
 fn edit_with_failing_upload(f: &Fixture, open: &str, rename_to: Option<&str>, body: &[u8]) {
     f.backend.fail_writes.store(1_000, Ordering::SeqCst);
+    f.backend.fail_session_writes.store(1_000, Ordering::SeqCst);
     let h = f.vfs.open(&p(open)).unwrap();
     f.vfs.overwrite(&h).unwrap();
     f.vfs.write(&h, 0, body, false, false).unwrap();
@@ -1167,6 +1331,7 @@ fn restart(f: Fixture, crash: bool) -> (Fixture, Vfs) {
         drop(old);
     }
     f.backend.fail_writes.store(0, Ordering::SeqCst);
+    f.backend.fail_session_writes.store(0, Ordering::SeqCst);
     let vfs = Vfs::new(f.backend.clone(), f._rt.handle().clone(), f.opts.clone()).unwrap();
     (f, vfs)
 }
@@ -1264,22 +1429,350 @@ fn journal_follows_rename_before_restart() {
     assert!(!f.root.path().join("a.txt").exists());
 }
 
+/// 업로드 저널을 쓰는 실시간 업로드 픽스처
+fn journaled_through() -> Fixture {
+    fixture_with(|o| {
+        o.meta_db = Some(o.staging_dir.with_file_name("meta.db"));
+        o.write_mode = WriteMode::Through;
+    })
+}
+
+/// 이름이 `<stem> (ExpanDrv 충돌 …)`인 원격 파일 목록
+fn conflict_copies(f: &Fixture, stem: &str) -> Vec<String> {
+    let prefix = format!("{stem} (ExpanDrv 충돌 ");
+    remote_names(f)
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix))
+        .collect()
+}
+
+#[test]
+fn close_without_cleanup_does_not_block_later_uploads() {
+    // 공유 위반처럼 커널이 열기를 거절하면 WinFsp는 Cleanup 없이 Close만 보냅니다.
+    for mode in [WriteMode::Through, WriteMode::Back] {
+        let f = fixture_with(|o| o.write_mode = mode);
+        std::fs::write(f.root.path().join("doc.txt"), b"old").unwrap();
+        let editor = f.vfs.open(&p("/doc.txt")).unwrap();
+        let rejected = f.vfs.open(&p("/doc.txt")).unwrap();
+        f.vfs.close(&rejected);
+        f.vfs.overwrite(&editor).unwrap();
+        f.vfs.write(&editor, 0, b"new", false, false).unwrap();
+        f.vfs.cleanup(&editor, false).unwrap();
+        f.vfs.close(&editor);
+        wait_until(|| f.vfs.s.nodes.lock().is_empty());
+        assert_eq!(remote(&f, "doc.txt"), b"new");
+    }
+}
+
+#[test]
+fn rejected_open_closed_last_still_uploads() {
+    let f = through();
+    std::fs::write(f.root.path().join("doc.txt"), b"old").unwrap();
+    let editor = f.vfs.open(&p("/doc.txt")).unwrap();
+    let rejected = f.vfs.open(&p("/doc.txt")).unwrap();
+    f.vfs.write(&editor, 0, b"new", false, false).unwrap();
+    f.vfs.cleanup(&editor, false).unwrap();
+    f.vfs.close(&editor);
+    f.vfs.close(&rejected);
+    assert_eq!(remote(&f, "doc.txt"), b"new");
+    assert!(f.vfs.s.nodes.lock().is_empty());
+}
+
+#[test]
+fn unmount_with_open_file_keeps_original_and_saves_copy() {
+    let f = journaled_through();
+    std::fs::write(f.root.path().join("doc.txt"), b"original").unwrap();
+    let existing = f.vfs.open(&p("/doc.txt")).unwrap();
+    f.vfs.write(&existing, 0, b"EDIT", false, false).unwrap();
+    let created = f.vfs.create(&p("/new.txt"), EntryKind::File).unwrap();
+    f.vfs.write(&created, 0, b"fresh", false, false).unwrap();
+    // 볼륨이 사라지면 열린 핸들의 정리 요청은 오지 않습니다.
+    f.vfs.detach();
+    f.vfs.sync(Duration::from_secs(15)).unwrap();
+    assert_eq!(remote(&f, "doc.txt"), b"original");
+    let copies = conflict_copies(&f, "doc");
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(remote(&f, &copies[0]), b"EDITinal");
+    assert_eq!(remote(&f, "new.txt"), b"fresh");
+}
+
+#[test]
+fn unmount_offline_with_open_file_resumes_on_next_mount() {
+    let f = journaled_through();
+    std::fs::write(f.root.path().join("doc.txt"), b"original").unwrap();
+    let h = f.vfs.open(&p("/doc.txt")).unwrap();
+    f.vfs.write(&h, 0, b"EDIT", false, false).unwrap();
+    f.backend.fail_writes.store(1_000, Ordering::SeqCst);
+    f.vfs.detach();
+    assert!(f.vfs.sync(Duration::from_millis(200)).is_err());
+    let (f, vfs) = restart(f, false);
+    vfs.sync(Duration::from_secs(15)).unwrap();
+    assert_eq!(remote(&f, "doc.txt"), b"original");
+    let copies = conflict_copies(&f, "doc");
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(remote(&f, &copies[0]), b"EDITinal");
+}
+
+#[test]
+fn through_commit_in_progress_survives_crash() {
+    let f = journaled_through();
+    std::fs::write(f.root.path().join("doc.txt"), b"old").unwrap();
+    *f.backend.write_delay.lock() = Duration::from_secs(2);
+    let h = f.vfs.open(&p("/doc.txt")).unwrap();
+    f.vfs.write(&h, 0, b"new", false, false).unwrap();
+    let (vfs, handle) = (f.vfs.clone(), h.clone());
+    // 닫기가 원격 확정을 기다리는 동안 프로세스가 사라진 상황입니다.
+    let stuck = std::thread::spawn(move || vfs.cleanup(&handle, false));
+    wait_until(|| f.backend.started_writes.load(Ordering::SeqCst) == 1);
+    *f.backend.write_delay.lock() = Duration::ZERO;
+    let again = Vfs::new(f.backend.clone(), f._rt.handle().clone(), f.opts.clone()).unwrap();
+    again.sync(Duration::from_secs(15)).unwrap();
+    assert_eq!(remote(&f, "doc.txt"), b"new");
+    assert!(
+        !stuck.is_finished(),
+        "이전 실행의 커밋보다 먼저 복구되어야 합니다"
+    );
+    stuck.join().unwrap().unwrap();
+}
+
+#[test]
+fn long_outage_does_not_stop_background_retries() {
+    let f = through();
+    let h = f.vfs.create(&p("/x"), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, b"x", false, false).unwrap();
+    f.backend.fail_session_writes.store(1, Ordering::SeqCst);
+    f.vfs.write(&h, 1, b"y", false, false).ok();
+    f.backend.fail_writes.store(2, Ordering::SeqCst);
+    f.vfs.cleanup(&h, false).unwrap();
+    // 재시도 한도를 이미 다 쓴 뒤에도 연결 오류면 다음 시도를 예약해야 합니다.
+    h.node.state.lock().failures = MAX_UPLOAD_RETRIES;
+    wait_until(|| f.backend.fail_writes.load(Ordering::SeqCst) == 0);
+    wait_until(|| {
+        let st = h.node.state.lock();
+        st.failures > MAX_UPLOAD_RETRIES && st.upload.is_some()
+    });
+}
+
+#[test]
+fn recovered_new_file_does_not_overwrite_file_created_meanwhile() {
+    let f = journaled_through();
+    f.backend.fail_writes.store(1_000, Ordering::SeqCst);
+    f.backend.fail_session_writes.store(1_000, Ordering::SeqCst);
+    let h = f.vfs.create(&p("/a.txt"), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, b"mine", false, false).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    std::fs::write(f.root.path().join("a.txt"), b"theirs").unwrap();
+    let (f, vfs) = restart(f, true);
+    vfs.sync(Duration::from_secs(15)).unwrap();
+    assert_eq!(remote(&f, "a.txt"), b"theirs");
+    let copies = conflict_copies(&f, "a");
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(remote(&f, &copies[0]), b"mine");
+}
+
+#[test]
+fn recovery_detects_remote_change_without_etag() {
+    let f = journaled_through();
+    f.backend.hide_etag.store(true, Ordering::SeqCst);
+    std::fs::write(f.root.path().join("doc.txt"), b"base").unwrap();
+    edit_with_failing_upload(&f, "/doc.txt", None, b"local edit");
+    std::fs::write(f.root.path().join("doc.txt"), b"remote edit").unwrap();
+    let (f, vfs) = restart(f, true);
+    vfs.sync(Duration::from_secs(15)).unwrap();
+    assert_eq!(remote(&f, "doc.txt"), b"remote edit");
+    assert_eq!(conflict_copies(&f, "doc").len(), 1);
+}
+
+#[test]
+fn editing_recovered_file_still_checks_remote_change() {
+    let f = journaled_through();
+    std::fs::write(f.root.path().join("doc.txt"), b"base").unwrap();
+    edit_with_failing_upload(&f, "/doc.txt", None, b"local edit");
+    std::fs::write(f.root.path().join("doc.txt"), b"remote edit").unwrap();
+    // 복구 업로드가 끝나기 전에 사용자가 같은 파일을 다시 저장합니다.
+    *f.backend.metadata_delay.lock() = Duration::from_millis(300);
+    let (f, vfs) = restart(f, true);
+    let h = vfs.open(&p("/doc.txt")).unwrap();
+    vfs.write(&h, 0, b"LOCAL", false, false).unwrap();
+    vfs.cleanup(&h, false).unwrap();
+    vfs.close(&h);
+    vfs.sync(Duration::from_secs(15)).unwrap();
+    assert_eq!(remote(&f, "doc.txt"), b"remote edit");
+    let copies = conflict_copies(&f, "doc");
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(remote(&f, &copies[0]), b"LOCAL edit");
+}
+
+#[test]
+fn recovery_waits_when_remote_version_is_unknown() {
+    let f = journaled_through();
+    std::fs::write(f.root.path().join("doc.txt"), b"base").unwrap();
+    edit_with_failing_upload(&f, "/doc.txt", None, b"local edit");
+    std::fs::write(f.root.path().join("doc.txt"), b"remote edit").unwrap();
+    // 버전 확인이 실패하면 덮어쓰지 말고 다음 시도로 미뤄야 합니다.
+    f.backend.fail_stats.store(1, Ordering::SeqCst);
+    let (f, vfs) = restart(f, true);
+    vfs.sync(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote(&f, "doc.txt"), b"remote edit");
+    assert_eq!(conflict_copies(&f, "doc").len(), 1);
+}
+
+#[test]
+fn through_failed_new_file_renamed_then_recovered_under_new_name() {
+    let f = journaled_through();
+    f.backend.fail_writes.store(1_000, Ordering::SeqCst);
+    f.backend.fail_session_writes.store(1_000, Ordering::SeqCst);
+    let h = f.vfs.create(&p("/tmp1"), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, b"body", false, false).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    let h = f.vfs.open(&p("/tmp1")).unwrap();
+    f.vfs.rename(&h, &p("/final.txt"), false).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    let (f, vfs) = restart(f, true);
+    vfs.sync(Duration::from_secs(15)).unwrap();
+    assert_eq!(remote_names(&f), ["final.txt"]);
+    assert_eq!(remote(&f, "final.txt"), b"body");
+}
+
+#[test]
+fn replacing_file_with_failed_upload_discards_its_journal() {
+    let f = journaled_through();
+    std::fs::write(f.root.path().join("doc.txt"), b"v1").unwrap();
+    edit_with_failing_upload(&f, "/doc.txt", None, b"v2 not uploaded");
+    f.backend.fail_writes.store(0, Ordering::SeqCst);
+    f.backend.fail_session_writes.store(0, Ordering::SeqCst);
+    // 임시 파일에 새 내용을 저장한 뒤 원본과 바꾸는 편집기 저장 방식입니다.
+    let h = f.vfs.create(&p("/doc.tmp"), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, b"v3", false, false).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    let h = f.vfs.open(&p("/doc.tmp")).unwrap();
+    f.vfs.rename(&h, &p("/doc.txt"), true).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    let (f, vfs) = restart(f, true);
+    vfs.sync(Duration::from_secs(15)).unwrap();
+    assert_eq!(remote_names(&f), ["doc.txt"]);
+    assert_eq!(remote(&f, "doc.txt"), b"v3");
+}
+
+/// 닫기 단계의 확정이 원격 응답을 기다리는 동안 다른 핸들이 `act`를 실행합니다.
+///
+/// `landed`면 원격 파일이 이미 만들어진 뒤 응답만 늦는 시점에, 아니면 만들어지기 전에 실행합니다.
+fn during_commit(f: &Fixture, new_file: bool, landed: bool, act: impl FnOnce(&Vfs)) {
+    if !new_file {
+        std::fs::write(f.root.path().join("a"), b"old").unwrap();
+    }
+    f.backend.random_write.store(false, Ordering::SeqCst);
+    let h = if new_file {
+        f.vfs.create(&p("/a"), EntryKind::File).unwrap()
+    } else {
+        f.vfs.open(&p("/a")).unwrap()
+    };
+    f.vfs.write(&h, 1, b"ew", false, false).unwrap();
+    f.vfs.write(&h, 0, b"n", false, false).unwrap();
+    let hold = if landed {
+        &f.backend.hold_reply
+    } else {
+        &f.backend.hold_write
+    };
+    hold.store(true, Ordering::SeqCst);
+    let started = f.backend.started_writes.load(Ordering::SeqCst);
+    let (vfs, handle) = (f.vfs.clone(), h.clone());
+    let commit = std::thread::spawn(move || {
+        vfs.cleanup(&handle, false).unwrap();
+        vfs.close(&handle);
+    });
+    wait_until(|| {
+        f.backend.started_writes.load(Ordering::SeqCst) > started
+            && (!landed || std::fs::read(f.root.path().join("a")).is_ok_and(|b| b == b"new"))
+    });
+    act(&f.vfs);
+    hold.store(false, Ordering::SeqCst);
+    commit.join().unwrap();
+    f.vfs.sync(Duration::from_secs(15)).unwrap();
+}
+
+const COMMIT_TIMINGS: [(bool, bool); 4] =
+    [(true, true), (true, false), (false, true), (false, false)];
+
+#[test]
+fn rename_during_commit_ends_up_at_new_path() {
+    for (new_file, landed) in COMMIT_TIMINGS {
+        let f = through();
+        during_commit(&f, new_file, landed, |vfs| {
+            let h = vfs.open(&p("/a")).unwrap();
+            vfs.rename(&h, &p("/b"), false).unwrap();
+            vfs.cleanup(&h, false).unwrap();
+            vfs.close(&h);
+        });
+        let case = format!("new_file={new_file} landed={landed}");
+        assert_eq!(remote_names(&f), ["b"], "{case}");
+        assert_eq!(remote(&f, "b"), b"new", "{case}");
+        assert_eq!(
+            f.vfs.take_transfer_events(),
+            [TransferEvent::Uploaded(p("/b"))],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn delete_during_commit_does_not_resurrect_file() {
+    for (new_file, landed) in COMMIT_TIMINGS {
+        let f = through();
+        during_commit(&f, new_file, landed, |vfs| {
+            let h = vfs.open(&p("/a")).unwrap();
+            vfs.cleanup(&h, true).unwrap();
+            vfs.close(&h);
+        });
+        let case = format!("new_file={new_file} landed={landed}");
+        assert!(remote_names(&f).is_empty(), "{case}");
+        assert!(matches!(f.vfs.stat(&p("/a")), Err(Error::NotFound)));
+    }
+}
+
+#[test]
+fn stale_staging_files_are_removed_on_start() {
+    let f = journaled_through();
+    let old = f.opts.staging_dir.join("old");
+    let recent = f.opts.staging_dir.join("recent");
+    std::fs::write(&old, b"x").unwrap();
+    std::fs::write(&recent, b"x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(SystemTime::now() - ORPHAN_AGE * 2)
+        .unwrap();
+    let (_f, _vfs) = restart(f, false);
+    assert!(!old.exists());
+    assert!(recent.exists());
+}
+
 #[test]
 fn conflict_name_format() {
-    let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let t: SystemTime = chrono::NaiveDate::from_ymd_opt(2026, 11, 6)
+        .and_then(|d| d.and_hms_opt(15, 30, 12))
+        .and_then(|d| d.and_local_timezone(chrono::Local).earliest())
+        .unwrap()
+        .into();
     assert_eq!(
         conflict_path(&p("/d/report.final.docx"), t)
             .unwrap()
             .as_str(),
-        "/d/report.final (ExpanDrv 충돌 2023-11-14 221320).docx"
+        "/d/report.final (ExpanDrv 충돌 2026-11-06 153012).docx"
     );
     assert_eq!(
         conflict_path(&p("/.bashrc"), t).unwrap().as_str(),
-        "/.bashrc (ExpanDrv 충돌 2023-11-14 221320)"
+        "/.bashrc (ExpanDrv 충돌 2026-11-06 153012)"
     );
     assert_eq!(
-        conflict_path(&p("/noext"), UNIX_EPOCH).unwrap().as_str(),
-        "/noext (ExpanDrv 충돌 1970-01-01 000000)"
+        conflict_path(&p("/noext"), t).unwrap().as_str(),
+        "/noext (ExpanDrv 충돌 2026-11-06 153012)"
     );
 }
 
@@ -1546,6 +2039,20 @@ fn rename_target_parent_uses_real_case() {
 }
 
 #[test]
+fn expired_login_is_reported_once_until_it_works_again() {
+    let f = fixture_with(|o| o.metadata_ttl = Duration::ZERO);
+    let expired = [TransferEvent::AuthFailed("expired".into())];
+    for _ in 0..2 {
+        f.backend.reject_auth.store(true, Ordering::SeqCst);
+        assert!(matches!(f.vfs.list(&p("/")), Err(Error::Auth(_))));
+        assert!(matches!(f.vfs.list(&p("/")), Err(Error::Auth(_))));
+        assert_eq!(f.vfs.take_transfer_events(), expired);
+        f.backend.reject_auth.store(false, Ordering::SeqCst);
+        f.vfs.list(&p("/")).unwrap();
+    }
+}
+
+#[test]
 fn authentication_and_not_found_do_not_trigger_offline_cooldown() {
     let f = fixture(false);
     let result: Result<()> = f._rt.block_on(
@@ -1587,7 +2094,8 @@ fn shutdown_releases_backend_held_by_directory_watcher() {
 mod live {
     use super::*;
     use expandrv_core::config::{
-        BackendConfig, EnvSecrets, FtpConfig, FtpTls, SecretSource, SftpConfig, WebDavConfig,
+        BackendConfig, EnvSecrets, FtpConfig, FtpTls, GoogleDriveConfig, S3Config, SecretSource,
+        SftpConfig, WebDavConfig,
     };
 
     fn env(name: &str) -> Option<String> {
@@ -1636,6 +2144,133 @@ mod live {
             }),
             pinned_cert_sha256: None,
         }))
+    }
+
+    fn s3() -> Option<BackendConfig> {
+        Some(BackendConfig::S3(S3Config {
+            endpoint: env("EXPANDRV_TEST_S3_ENDPOINT")?,
+            region: "us-east-1".into(),
+            bucket: env("EXPANDRV_TEST_S3_BUCKET")?,
+            prefix: String::new(),
+            access_key_id: env("EXPANDRV_TEST_S3_ACCESS_KEY")?,
+            secret_access_key: SecretSource::Env {
+                var: "EXPANDRV_TEST_S3_SECRET_KEY".into(),
+            },
+            path_style: true,
+        }))
+    }
+
+    fn gdrive() -> Option<BackendConfig> {
+        Some(BackendConfig::GoogleDrive(GoogleDriveConfig {
+            client_id: env("EXPANDRV_GOOGLE_CLIENT_ID")?,
+            client_secret: Some(SecretSource::Env {
+                var: "EXPANDRV_GOOGLE_CLIENT_SECRET".into(),
+            }),
+            refresh_token: SecretSource::Credential {
+                target: env("EXPANDRV_TEST_GDRIVE_CREDENTIAL")?,
+            },
+            account: None,
+            shared_drive_id: None,
+            root_folder_id: None,
+        }))
+    }
+
+    /// WinFsp가 보내는 순서로 작은 파일을 저장하고 걸린 시간(ms)을 돌려줍니다.
+    fn save(vfs: &Vfs, file: &RemotePath, data: &[u8]) -> f64 {
+        let at = Instant::now();
+        let h = match vfs.stat(file) {
+            Ok(_) => {
+                let h = vfs.open(file).unwrap();
+                vfs.overwrite(&h).unwrap();
+                h
+            }
+            Err(Error::NotFound) => vfs.create(file, EntryKind::File).unwrap(),
+            Err(e) => panic!("{e}"),
+        };
+        vfs.write(&h, 0, data, false, false).unwrap();
+        vfs.cleanup(&h, false).unwrap();
+        vfs.close(&h);
+        at.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// 종류별 작은 파일 저장 시간. 서버에 네트워크 지연을 넣고 실행해 비교합니다.
+    /// 닫은 뒤의 속성 확인이 끝나도록 저장 사이에 잠깐 쉬며, 쉬지 않고 이어 저장한 시간은 따로 잽니다.
+    /// 폴더는 `EXPANDRV_TEST_BENCH_DIR`(없으면 `/vfs-bench`)이고 만든 파일은 지우지 않습니다.
+    #[test]
+    #[ignore = "실제 서버 성능 비교"]
+    fn save_latency_by_backend() {
+        const ROUNDS: usize = 7;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        for (tag, cfg) in [
+            ("sftp", sftp()),
+            ("ftp", ftp()),
+            ("webdav", webdav()),
+            ("s3", s3()),
+            ("gdrive", gdrive()),
+        ] {
+            let Some(cfg) = cfg else { continue };
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let backend = rt
+                .block_on(expandrv_backends::connect(
+                    &cfg,
+                    None,
+                    &expandrv_secrets::Secrets,
+                ))
+                .unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let vfs = Vfs::new(
+                backend.clone(),
+                rt.handle().clone(),
+                VfsOptions::new(staging.path().join("stage")),
+            )
+            .unwrap();
+            let dir = p(&env("EXPANDRV_TEST_BENCH_DIR").unwrap_or_else(|| "/vfs-bench".into()));
+            match rt.block_on(backend.mkdir(&dir)) {
+                Ok(_) | Err(Error::AlreadyExists) => {}
+                Err(e) => panic!("{tag}: {e}"),
+            }
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let file = |name: &str| dir.join(&format!("{name}-{nanos:x}.txt")).unwrap();
+            let same = file("same");
+            save(&vfs, &same, b"warm up");
+
+            let pause = || std::thread::sleep(Duration::from_millis(400));
+            let (mut again, mut listed, mut cold, mut fresh) = (vec![], vec![], vec![], vec![]);
+            let mut at_once = vec![];
+            for i in 0..ROUNDS {
+                let text = format!("round {i}");
+                pause();
+                again.push(save(&vfs, &same, text.as_bytes()));
+                at_once.push(save(&vfs, &same, text.as_bytes()));
+                pause();
+                vfs.refresh();
+                cold.push(save(&vfs, &same, text.as_bytes()));
+                pause();
+                vfs.refresh();
+                vfs.list(&dir).unwrap();
+                listed.push(save(&vfs, &same, text.as_bytes()));
+                pause();
+                fresh.push(save(&vfs, &file(&format!("new{i}")), text.as_bytes()));
+                let len = text.len() as u64;
+                let got = rt.block_on(backend.read_range(&same, 0, len)).unwrap();
+                assert_eq!(&got[..], text.as_bytes(), "{tag}");
+            }
+            println!(
+                "PERFORMANCE_SAVE {tag}: 재저장 {:.0}ms, 목록 뒤 {:.0}ms, 처음 여는 파일 {:.0}ms, 새 파일 {:.0}ms, 바로 이어 저장 {:.0}ms",
+                median(again),
+                median(listed),
+                median(cold),
+                median(fresh),
+                median(at_once)
+            );
+            vfs.shutdown();
+        }
     }
 
     /// 탐색기 복사 순서(생성, 크기 설정, 순차 쓰기, 정리)를 VFS 실시간 모드로 수행하고 원격 내용을 대조합니다.

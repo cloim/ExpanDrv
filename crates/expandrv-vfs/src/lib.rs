@@ -40,10 +40,10 @@ use std::io::Write;
 use std::os::windows::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 /// 일시 오류로 실패한 원격 읽기를 다시 시도하는 횟수와 첫 대기 시간(이후 두 배씩)
@@ -56,8 +56,14 @@ const OFFLINE_COOLDOWN: Duration = Duration::from_secs(30);
 const LIVENESS_WINDOW: Duration = Duration::from_secs(10);
 const CACHE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const QUOTA_TTL: Duration = Duration::from_secs(60);
-/// 자동 재시도 횟수. 넘으면 다음 정리나 `sync` 때 다시 시도합니다.
+/// 권한이나 용량처럼 기다려도 풀리지 않는 오류의 자동 재시도 횟수. 넘으면 다음 정리나 `sync` 때 다시
+/// 시도합니다. 연결 오류는 횟수와 관계없이 계속 다시 시도합니다.
 const MAX_UPLOAD_RETRIES: u32 = 5;
+/// 저널에 없는 스테이징 파일을 이만큼 지난 뒤에 지웁니다. 비정상 종료 때 쓰던 중이던 파일입니다.
+const ORPHAN_AGE: Duration = Duration::from_secs(24 * 3600);
+/// 원격에 같은 이름이 있으면 언제나 충돌 사본으로 올리게 하는 기준 버전. 원격에 없던 새 파일과
+/// 쓰던 도중에 드라이브가 해제된 파일에 씁니다.
+const NEVER_OVERWRITE: &str = "";
 /// 이 시간 안에 열거한 디렉터리만 원격 변경을 확인합니다.
 const WATCH_WINDOW: Duration = Duration::from_secs(600);
 const MAX_WATCHED_DIRS: usize = 64;
@@ -104,6 +110,8 @@ pub enum TransferEvent {
     Conflict(RemotePath),
     /// 호출 프로그램이 닫은 뒤의 커밋이 실패했습니다. 변경분은 저널에 남겨 백그라운드에서 다시 시도합니다.
     Failed(RemotePath, String),
+    /// 마운트한 뒤 로그인이 만료되거나 취소되어 원격이 요청을 거부합니다. 다시 성공할 때까지 한 번만 알립니다.
+    AuthFailed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -182,9 +190,20 @@ struct Shared {
     /// 마지막으로 데이터 전송이 성공한 시각
     alive_at: Arc<Mutex<Option<Instant>>>,
     events: Mutex<Vec<TransferEvent>>,
+    /// 인증 실패를 이미 알렸는지 여부
+    auth_failed: AtomicBool,
     /// 마지막 업로드 집계. 노드 표 잠금이 바쁠 때 돌려줍니다.
     last_counts: Mutex<UploadCounts>,
     background: Mutex<Vec<AbortHandle>>,
+    /// 원격에는 확정했고 서버가 기록한 속성을 확인하는 중인 파일
+    confirms: Mutex<HashMap<RemotePath, Confirm>>,
+    next_confirm: AtomicU64,
+}
+
+/// 확정한 파일의 속성 확인. `done`은 확인이 끝나거나 취소되면 닫힙니다.
+struct Confirm {
+    id: u64,
+    done: watch::Receiver<()>,
 }
 
 /// 순차 선행 읽기가 받을 블록 범위. 작업이 도는 동안 읽기가 진행되면 `end`를 늘립니다.
@@ -206,6 +225,8 @@ impl Drop for ActiveDownload<'_> {
 pub struct FileHandle {
     node: Arc<Node>,
     read_pattern: Mutex<read_pattern::ReadPattern>,
+    /// 열린 핸들 수에서 이미 뺐는지 여부
+    cleaned: AtomicBool,
 }
 
 struct Node {
@@ -237,9 +258,9 @@ struct NodeState {
     deleted: bool,
     /// 업로드 저널에 기록한 스테이징 파일 경로
     journaled: Option<PathBuf>,
-    /// 편집을 시작할 때의 원격 버전. 복구 업로드에서 충돌 판단에 씁니다.
+    /// 편집을 시작할 때의 원격 버전([`version`] 또는 [`NEVER_OVERWRITE`]). 복구 업로드에서 충돌 판단에 씁니다.
     base_etag: Option<String>,
-    /// 이전 실행의 저널에서 되살린 노드
+    /// 이전 실행의 저널에서 되살렸거나 쓰던 도중 드라이브가 해제된 노드. 덮어쓰기 전에 원격 버전을 확인합니다.
     recovered: bool,
     /// 끊긴 스테이징 다운로드(파일, 받은 바이트, 원격 버전). 같은 버전이면 이어받습니다.
     partial: Option<(NamedTempFile, u64, String)>,
@@ -257,6 +278,8 @@ struct NodeState {
     local_only: bool,
     /// 백그라운드 업로드가 연결을 얻어 실제로 전송 중
     transferring: bool,
+    /// 확정한 뒤 `entry`를 서버가 기록한 속성으로 바꿀 확인 작업
+    confirming: Option<u64>,
 }
 
 /// 업로드가 끝나지 않은 파일 수를 상태별로 나눈 값
@@ -293,7 +316,7 @@ struct StreamState {
 enum StreamCmd {
     Write(u64, Bytes, OwnedSemaphorePermit),
     Flush(oneshot::Sender<Result<()>>),
-    Finish(oneshot::Sender<Result<Entry>>),
+    Finish(oneshot::Sender<Result<Option<Entry>>>),
     Abort,
 }
 
@@ -426,6 +449,9 @@ impl NodeState {
         }
         self.transferring = false;
         self.generation += 1;
+        if !self.dirty {
+            self.base_etag = Some(version(&self.entry));
+        }
     }
 
     /// 실시간 세션을 버리고 정리 때 전체 업로드로 전환합니다.
@@ -449,6 +475,17 @@ impl NodeState {
 }
 
 impl FileHandle {
+    /// 열린 핸들 수를 한 번만 내립니다. 이 호출로 마지막 핸들이 정리되었으면 true입니다.
+    fn detach(&self) -> bool {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.node
+            .opens
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            == Ok(1)
+    }
+
     pub fn path(&self) -> RemotePath {
         self.node.path.lock().clone()
     }
@@ -461,14 +498,22 @@ impl FileHandle {
 fn version(e: &Entry) -> String {
     match &e.etag {
         Some(t) => t.clone(),
-        None => {
-            let ns = e
-                .modified
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            format!("{}-{ns}", e.size)
-        }
+        None => size_and_time(e),
     }
+}
+
+fn size_and_time(e: &Entry) -> String {
+    let ns = e
+        .modified
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{ns}", e.size)
+}
+
+/// 원격 항목이 편집을 시작할 때의 버전 그대로인지 확인합니다. 시각을 설정한 직후처럼 표식 없이 기록한
+/// 기준은 크기와 수정 시각으로 비교합니다.
+fn unchanged(remote: &Entry, base: &str) -> bool {
+    remote.etag.as_deref() == Some(base) || size_and_time(remote) == base
 }
 
 fn offline(e: &Error) -> bool {
@@ -513,6 +558,14 @@ impl Shared {
         let result = tokio::time::timeout(timeout, fut)
             .await
             .unwrap_or(Err(Error::Timeout));
+        match &result {
+            Ok(_) => self.auth_failed.store(false, Ordering::SeqCst),
+            Err(Error::Auth(e)) if !self.auth_failed.swap(true, Ordering::SeqCst) => {
+                tracing::warn!(error = %e, "원격이 인증을 거부했습니다");
+                self.event(TransferEvent::AuthFailed(e.clone()));
+            }
+            Err(_) => {}
+        }
         // 저장본이 있는 짧은 확인 조회가 늦었을 뿐이고 서버가 최근까지 응답했다면, 이번 호출만
         // 저장본으로 답하고 드라이브 전체를 오프라인 대기로 돌리지 않습니다.
         let busy_but_alive =
@@ -724,12 +777,17 @@ impl Shared {
                 // 복구 업로드인데 그사이 원격이 바뀌었으면 덮어쓰지 않고 충돌 사본으로 올립니다.
                 let mut target = path.clone();
                 let mut remote_kept = None;
-                if let Some(base) = &recovered_base
-                    && let Ok(remote) = s.background_backend.stat(&path).await
-                    && remote.etag.as_deref() != Some(base.as_str())
-                {
-                    target = conflict_path(&path, SystemTime::now())?;
-                    remote_kept = Some(remote);
+                if let Some(base) = &recovered_base {
+                    match s.background_backend.stat(&path).await {
+                        Ok(remote) if unchanged(&remote, base) => {}
+                        Ok(remote) => {
+                            target = conflict_path(&path, SystemTime::now())?;
+                            remote_kept = Some(remote);
+                        }
+                        Err(Error::NotFound) => {}
+                        // 원격 상태를 모르면 덮어쓰지 않고 다음 시도로 미룹니다.
+                        Err(e) => return Err(e),
+                    }
                 }
                 let mut e = s.background_backend.write(&target, source).await?;
                 s.mark_alive();
@@ -766,6 +824,7 @@ impl Shared {
         }
         st.upload = None;
         st.transferring = false;
+        let mut keep_trying = false;
         match outcome {
             Some((path, Ok(entry))) if st.generation == generation && !st.deleted => {
                 tracing::debug!(%path, size = entry.size, "업로드 완료");
@@ -776,12 +835,13 @@ impl Shared {
                 self.finalize_upload(&path, &mut st, entry);
             }
             Some((path, Err(e))) => {
-                st.failures += 1;
+                st.failures = st.failures.saturating_add(1);
+                keep_trying = offline(&e);
                 tracing::warn!(%path, error = %e, attempt = st.failures, "업로드 실패");
             }
             _ => {}
         }
-        let retry = st.dirty && !st.deleted && st.failures <= MAX_UPLOAD_RETRIES;
+        let retry = st.dirty && !st.deleted && (keep_trying || st.failures <= MAX_UPLOAD_RETRIES);
         let delay = Duration::from_secs(1 << st.failures.min(6));
         drop(st);
         if retry && node.opens.load(Ordering::SeqCst) == 0 {
@@ -806,6 +866,7 @@ impl Shared {
         st.size_hint = None;
         st.local_only = false;
         st.transferring = false;
+        st.confirming = None;
         if let Some(stream) = st.stream.take() {
             stream.abort();
         }
@@ -820,6 +881,72 @@ impl Shared {
         self.drop_blocks(path);
     }
 
+    /// 확정한 파일의 속성을 뒤에서 확인합니다. 호출 프로그램의 닫기는 기다리지 않게 하고, 그사이 같은 파일을
+    /// 찾는 요청은 [`Shared::wait_confirms`]로 기다려 임시 속성을 보지 않습니다.
+    fn confirm_later(self: &Arc<Self>, node: &Arc<Node>, path: &RemotePath, st: &mut NodeState) {
+        let id = self.next_confirm.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, done) = watch::channel(());
+        st.confirming = Some(id);
+        self.confirms
+            .lock()
+            .insert(path.clone(), Confirm { id, done });
+        let (s, node, path) = (self.clone(), node.clone(), path.clone());
+        self.spawn_background(async move {
+            let result = s.remote_read(s.backend.stat(&path), false).await;
+            s.confirmed(&node, &path, id, result);
+            drop(tx);
+        });
+    }
+
+    fn confirmed(&self, node: &Node, path: &RemotePath, id: u64, result: Result<Entry>) {
+        let mut st = lock_in_task(&node.state);
+        // 그사이 다시 올렸거나 옮겼거나 시각을 바꿨으면 결과를 쓰지 않습니다.
+        if st.confirming == Some(id) {
+            st.confirming = None;
+            match result {
+                _ if st.deleted => {}
+                // 확인하는 사이 이어서 고치고 있으면 복구할 때 비교할 원격 버전만 바로잡습니다.
+                Ok(entry) if st.dirty => st.base_etag = Some(version(&entry)),
+                Err(_) if st.dirty => {}
+                Ok(entry) => {
+                    self.refresh_metadata_epoch();
+                    st.entry = entry.clone();
+                    self.persist_entry(path, &entry);
+                    self.meta.upsert_child(path, entry);
+                }
+                Err(e) => {
+                    tracing::debug!(%path, error = %e, "확정한 파일의 속성 확인 실패: 다음 조회 때 다시 확인");
+                    self.meta.invalidate(path);
+                }
+            }
+        }
+        let mut confirms = self.confirms.lock();
+        if confirms.get(path).is_some_and(|c| c.id == id) {
+            confirms.remove(path);
+        }
+    }
+
+    /// `wanted`에 해당하는 파일의 속성 확인이 끝날 때까지 기다립니다.
+    fn wait_confirms(&self, wanted: impl Fn(&RemotePath) -> bool) {
+        let pending: Vec<watch::Receiver<()>> = self
+            .confirms
+            .lock()
+            .iter()
+            .filter(|(path, _)| wanted(path))
+            .map(|(_, c)| c.done.clone())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let _ = self.run(async {
+            for mut done in pending {
+                // 보내는 쪽이 사라지면 끝난 것입니다.
+                while done.changed().await.is_ok() {}
+            }
+            Ok(())
+        });
+    }
+
     /// 변경분을 업로드 저널에 기록합니다. 스테이징 파일이 바뀌었으면 기록을 갱신합니다.
     fn journal(&self, path: &RemotePath, st: &mut NodeState) {
         let (Some(store), Some(staged)) = (&self.store, &st.staged) else {
@@ -827,9 +954,6 @@ impl Shared {
         };
         if st.journaled.as_deref() == Some(staged.path()) {
             return;
-        }
-        if st.journaled.is_none() {
-            st.base_etag = st.entry.etag.clone();
         }
         match store.journal_put(path, staged.path(), st.base_etag.as_deref()) {
             Ok(()) => st.journaled = Some(staged.path().to_owned()),
@@ -889,6 +1013,12 @@ impl Shared {
             if !st.dirty || st.deleted || st.committing || self.closed.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            if st.recovered {
+                // 원격이 바뀌었는지 먼저 확인해야 하므로 충돌을 처리하는 백그라운드 업로드로 넘깁니다.
+                drop(st);
+                self.schedule_upload(node, Duration::ZERO);
+                return Ok(());
+            }
             let Some(staged) = st.staged.as_ref() else {
                 return Ok(());
             };
@@ -900,11 +1030,17 @@ impl Shared {
             };
             let stream = st.stream.take();
             let mtime = st.pending_mtime;
+            let local = Entry {
+                etag: None,
+                ..st.entry.clone()
+            };
             // 예약된 백그라운드 업로드가 있으면 지금 커밋으로 대신합니다.
             if let Some((_, h)) = st.upload.take() {
                 h.abort();
             }
             st.committing = true;
+            // 내용이 완성되었으므로 확정 중에 프로세스가 사라져도 다음 실행에서 이어 올리게 합니다.
+            self.journal(&path, &mut st);
             drop(st);
 
             let mut result = match stream {
@@ -921,22 +1057,54 @@ impl Shared {
                 if !matches!(e, Error::Cancelled) {
                     tracing::warn!(%path, error = %e, "실시간 업로드 확정 실패: 전체 업로드로 전환");
                 }
-                result = self.rt.block_on(self.backend.write(&path, full));
+                result = self.rt.block_on(self.backend.put(&path, full));
             }
             if let Ok(entry) = &mut result
                 && let Some(m) = mtime.filter(|_| self.backend.capabilities().set_mtime)
             {
                 match self.run(self.backend.set_mtime(&path, m)) {
+                    // 시각까지 정했으므로 서버에 다시 묻지 않습니다.
                     Ok(()) => {
-                        entry.modified = Some(m);
-                        entry.etag = None;
+                        *entry = Some(Entry {
+                            modified: Some(m),
+                            etag: None,
+                            ..entry.take().unwrap_or_else(|| local.clone())
+                        });
                     }
                     Err(e) => tracing::warn!(%path, error = %e, "수정 시각 반영 실패"),
                 }
             }
 
             let mut st = node.state.lock();
+            let now = node.path.lock().clone();
+            if now != path && !st.deleted {
+                // 커밋하는 동안 이름이 바뀌었습니다. 옛 이름으로 올라간 결과를 새 이름으로 옮깁니다.
+                // 옮기지 못하면 아래 실패 처리를 거쳐 새 이름으로 다시 올립니다.
+                drop(st);
+                if let Ok(entry) = &mut result {
+                    match self.run(self.backend.rename(&path, &now, true)) {
+                        // 원격 이름 변경이 커밋보다 늦었으면 새 내용이 이미 함께 옮겨졌습니다.
+                        Ok(()) | Err(Error::NotFound) => {
+                            if let Some(entry) = entry {
+                                entry.name = now.name().unwrap_or_default().to_owned();
+                            }
+                        }
+                        Err(e) => result = Err(e),
+                    }
+                }
+                st = node.state.lock();
+            }
+            let path = now;
             st.committing = false;
+            if result.is_ok() {
+                st.local_only = false;
+                if st.deleted {
+                    // 커밋하는 동안 삭제되었습니다. 뒤늦게 만들어진 원격 파일을 지웁니다.
+                    drop(st);
+                    self.remove_resurrected(node, &path);
+                    return Ok(());
+                }
+            }
             if st.generation != generation || st.deleted {
                 // 커밋 중에 내용이 다시 바뀌었습니다. 핸들이 없으면 새 내용을 이어서 올립니다.
                 drop(st);
@@ -947,9 +1115,17 @@ impl Shared {
             }
             return match result {
                 Ok(entry) => {
+                    let unconfirmed = entry.is_none();
+                    let entry = entry.unwrap_or(Entry {
+                        name: path.name().unwrap_or_default().to_owned(),
+                        ..local
+                    });
                     tracing::debug!(%path, size = entry.size, "실시간 업로드 완료");
                     self.event(TransferEvent::Uploaded(path.clone()));
                     self.finalize_upload(&path, &mut st, entry);
+                    if unconfirmed {
+                        self.confirm_later(node, &path, &mut st);
+                    }
                     Ok(())
                 }
                 Err(e) if from_caller => {
@@ -969,6 +1145,22 @@ impl Shared {
                     Err(e)
                 }
             };
+        }
+    }
+
+    /// 삭제된 뒤 커밋이 끝나 되살아난 원격 파일을 지웁니다. 그사이 같은 이름으로 만든 새 파일은 건드리지 않습니다.
+    fn remove_resurrected(&self, node: &Arc<Node>, path: &RemotePath) {
+        let replaced = self
+            .nodes
+            .lock()
+            .get(path)
+            .is_some_and(|n| !Arc::ptr_eq(n, node));
+        if replaced {
+            return;
+        }
+        match self.run(self.backend.delete(path, EntryKind::File)) {
+            Ok(()) | Err(Error::NotFound) => {}
+            Err(e) => tracing::warn!(%path, error = %e, "커밋 중 삭제한 파일의 원격 정리 실패"),
         }
     }
 
@@ -1220,6 +1412,7 @@ impl Shared {
                 return 0;
             }
         };
+        self.remove_orphans(&records);
         let mut count = 0;
         for (path, staging, base_etag) in records {
             let file = match std::fs::OpenOptions::new()
@@ -1271,6 +1464,7 @@ impl Shared {
                     size_hint: None,
                     committing: false,
                     local_only: false,
+                    confirming: None,
                     transferring: false,
                 }),
             });
@@ -1279,6 +1473,31 @@ impl Shared {
             count += 1;
         }
         count
+    }
+
+    /// 저널에 없는 오래된 스테이징 파일을 지웁니다. 원래 이름과 완성 여부를 알 수 없어 되살릴 수 없습니다.
+    fn remove_orphans(&self, records: &[(RemotePath, PathBuf, Option<String>)]) {
+        let Ok(files) = std::fs::read_dir(&self.opts.staging_dir) else {
+            return;
+        };
+        for file in files.flatten() {
+            let staging = file.path();
+            let old = file
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ORPHAN_AGE));
+            if !old || records.iter().any(|(_, s, _)| *s == staging) {
+                continue;
+            }
+            match std::fs::remove_file(&staging) {
+                Ok(()) => {
+                    tracing::info!(staging = %staging.display(), "남은 스테이징 파일을 지웠습니다")
+                }
+                Err(e) => {
+                    tracing::warn!(staging = %staging.display(), error = %e, "남은 스테이징 파일 정리 실패")
+                }
+            }
+        }
     }
 
     /// 최근 열거한 디렉터리를 다시 읽어 마지막 목록과 비교합니다.
@@ -1314,9 +1533,16 @@ impl Shared {
                 }
             };
             self.refresh_metadata_epoch();
+            let confirming: Vec<String> = self
+                .confirms
+                .lock()
+                .keys()
+                .filter(|p| p.parent().as_ref() == Some(&dir))
+                .filter_map(|p| p.name().map(str::to_owned))
+                .collect();
             // 작업 중인 로컬 항목은 비교 기준을 유지하고 원격의 중간 상태를 가져오지 않습니다.
             // 노드 표와 상태 모두 기다리지 않으며 확정과의 경합은 replace_dir_if로 확인합니다.
-            let ignored: Vec<String> = {
+            let mut ignored: Vec<String> = {
                 let Some(nodes) = self.nodes.try_lock() else {
                     continue;
                 };
@@ -1331,6 +1557,7 @@ impl Shared {
                     .filter_map(|(path, _)| path.name().map(str::to_owned))
                     .collect()
             };
+            ignored.extend(confirming);
             new.retain(|e| !ignored.contains(&e.name));
             new.extend(old.iter().filter(|e| ignored.contains(&e.name)).cloned());
             let diff = diff_listing(&dir, &old, &new);
@@ -1398,8 +1625,11 @@ impl Vfs {
             offline_until: Mutex::new(None),
             alive_at: Arc::new(Mutex::new(None)),
             events: Mutex::new(Vec::new()),
+            auth_failed: AtomicBool::new(false),
             last_counts: Mutex::new(UploadCounts::default()),
             background: Mutex::new(Vec::new()),
+            confirms: Mutex::new(HashMap::new()),
+            next_confirm: AtomicU64::new(0),
             opts,
         });
         // 유휴 블록 정리 작업. VFS가 사라지면 멈춥니다.
@@ -1423,6 +1653,34 @@ impl Vfs {
         Ok(Self { s })
     }
 
+    /// 볼륨이 사라진 직후 호출합니다. 열려 있던 핸들의 정리 요청은 더 오지 않으므로 모두 닫힌 것으로 봅니다.
+    ///
+    /// 프로그램이 쓰던 중이던 파일은 내용이 완성되지 않았을 수 있습니다. 원격의 기존 파일을 덮어쓰지 않고
+    /// 충돌 사본으로 올리게 합니다.
+    pub fn detach(&self) {
+        let nodes: Vec<Arc<Node>> = self.s.nodes.lock().values().cloned().collect();
+        for node in nodes {
+            if node.opens.swap(0, Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let mut st = node.state.lock();
+            if !st.dirty || st.deleted {
+                continue;
+            }
+            st.begin_change();
+            if st.stream.is_some() {
+                st.drop_stream();
+            }
+            let path = node.path.lock().clone();
+            tracing::warn!(%path, "쓰는 중에 드라이브가 해제되어 원본을 덮어쓰지 않고 올립니다");
+            st.recovered = true;
+            st.base_etag = Some(NEVER_OVERWRITE.to_owned());
+            // 이미 기록한 저널이 있으면 기준 버전을 바꿔 다시 기록합니다.
+            st.journaled = None;
+            self.s.journal(&path, &mut st);
+        }
+    }
+
     /// 마운트 해제 뒤 호출합니다. 진행 중 업로드를 멈추고 남은 변경분은 저널과 스테이징 파일로 남깁니다.
     pub fn shutdown(&self) {
         self.s.closed.store(true, Ordering::SeqCst);
@@ -1434,6 +1692,10 @@ impl Vfs {
             }
             if let Some(stream) = st.stream.take() {
                 stream.abort();
+            }
+            if st.dirty && !st.deleted {
+                let path = node.path.lock().clone();
+                self.s.journal(&path, &mut st);
             }
         }
         for task in &tasks {
@@ -1473,6 +1735,8 @@ impl Vfs {
         if path.is_root() {
             return Ok((RemotePath::root(), Entry::dir("")));
         }
+        self.s
+            .wait_confirms(|p| p.as_str().eq_ignore_ascii_case(path.as_str()));
         if let Some(node) = self.open_node(path) {
             let st = node.state.lock();
             if !st.deleted {
@@ -1547,10 +1811,20 @@ impl Vfs {
     }
 
     /// 디렉터리 목록. 열린 노드의 스테이징 크기와 시각을 반영합니다.
+    /// 종류와 속성만 필요한 조회. 목록을 받아 둔 폴더는 원격에 다시 묻지 않으며 시각은 비어 있습니다.
+    pub fn kind(&self, path: &RemotePath) -> Result<(RemotePath, Entry)> {
+        self.s.refresh_metadata_epoch();
+        if self.s.meta.dir(path).is_some() {
+            return Ok((path.clone(), Entry::dir(path.name().unwrap_or_default())));
+        }
+        self.stat(path)
+    }
+
     pub fn list(&self, path: &RemotePath) -> Result<Arc<Vec<Entry>>> {
         let s = &self.s;
         s.refresh_metadata_epoch();
         s.watched.lock().insert(path.clone(), Instant::now());
+        s.wait_confirms(|p| p.parent().as_ref() == Some(path));
         let list = match s.meta.dir(path) {
             Some(l) => l,
             None => {
@@ -1646,6 +1920,7 @@ impl Vfs {
                         committing: false,
                         local_only: false,
                         transferring: false,
+                        confirming: None,
                     }),
                 })
             })
@@ -1654,6 +1929,7 @@ impl Vfs {
         Arc::new(FileHandle {
             node,
             read_pattern: Mutex::new(read_pattern::ReadPattern::default()),
+            cleaned: AtomicBool::new(false),
         })
     }
 
@@ -1671,7 +1947,7 @@ impl Vfs {
             Err(e) => return Err(e),
         }
         if let Some(parent) = path.parent()
-            && !self.stat(&parent)?.1.is_dir()
+            && !self.kind(&parent)?.1.is_dir()
         {
             return Err(Error::NotADirectory);
         }
@@ -1697,6 +1973,7 @@ impl Vfs {
                 st.reset_fresh(staged);
                 st.local_only = true;
                 st.dirty = true;
+                st.base_etag = Some(NEVER_OVERWRITE.to_owned());
             }
             s.meta.upsert_child(path, entry);
             return Ok(h);
@@ -1998,6 +2275,7 @@ impl Vfs {
         } else if s.backend.capabilities().set_mtime && !s.opts.read_only {
             s.run(s.backend.set_mtime(&h.path(), mtime))?;
             st.entry.modified = Some(mtime);
+            st.confirming = None;
             // 시각 변경 전의 버전 표식은 유효하지 않으며 다음 폴링에서 다시 확인합니다.
             st.entry.etag = None;
             s.meta.upsert_child(&h.path(), st.entry.clone());
@@ -2041,11 +2319,19 @@ impl Vfs {
             return self.rename_local(h, &from, to, replace);
         }
 
+        // 속성 확인 결과가 이름을 바꾼 뒤 옛 경로에 남지 않게 먼저 끝냅니다.
+        s.wait_confirms(|p| p.starts_with(&from) || p == to);
+        // 바꿔 놓을 대상의 남은 업로드가 새 내용을 나중에 덮어쓰지 않게 먼저 멈춥니다.
+        let replaced = self.open_node(to).filter(|n| !Arc::ptr_eq(n, &h.node));
+        if let Some(node) = &replaced {
+            node.state.lock().begin_change();
+        }
         // 옛 경로로 가는 업로드를 멈추고 이름 변경 뒤 새 경로로 다시 올립니다.
         // 원격 호출 동안 노드 테이블 잠금을 쥐지 않도록 대상만 먼저 모읍니다.
         let mut requeue = Vec::new();
         for node in s.nodes.lock().iter().filter(|(p, _)| p.starts_with(&from)) {
             let mut st = node.1.state.lock();
+            st.confirming = None;
             if st.upload.is_some() {
                 st.begin_change();
                 requeue.push(node.1.clone());
@@ -2056,10 +2342,13 @@ impl Vfs {
             }
         }
         if let Err(e) = s.run(s.backend.rename(&from, to, replace)) {
-            for node in requeue {
-                s.schedule_upload(&node, Duration::ZERO);
+            for node in requeue.iter().chain(&replaced) {
+                s.schedule_upload(node, Duration::ZERO);
             }
             return Err(e);
+        }
+        if let Some(node) = &replaced {
+            self.discard(node, to);
         }
         let mut nodes = s.nodes.lock();
         let moved: Vec<RemotePath> = nodes
@@ -2096,6 +2385,24 @@ impl Vfs {
         Ok(())
     }
 
+    /// 이름 변경으로 바뀌어 사라진 대상의 남은 변경분과 저널을 버립니다.
+    fn discard(&self, node: &Arc<Node>, path: &RemotePath) {
+        let mut st = node.state.lock();
+        st.begin_change();
+        if let Some(stream) = st.stream.take() {
+            stream.abort();
+        }
+        st.staged = None;
+        st.dirty = false;
+        st.deleted = true;
+        if st.journaled.take().is_some()
+            && let Some(store) = &self.s.store
+            && let Err(e) = store.journal_remove(path)
+        {
+            tracing::warn!(%path, error = %e, "업로드 저널 정리 실패");
+        }
+    }
+
     /// 원격에 아직 없는 새 파일의 이름 변경. 원격 호출 없이 노드만 옮기고 확정 때 새 경로로 올립니다.
     fn rename_local(
         &self,
@@ -2113,8 +2420,17 @@ impl Vfs {
                 Err(e) => return Err(e),
             }
         }
+        if let Some(node) = self.open_node(to)
+            && !Arc::ptr_eq(&node, &h.node)
+        {
+            self.discard(&node, to);
+        }
         {
             let mut st = h.node.state.lock();
+            // 앞선 실패로 예약된 재시도도 옛 경로로 가므로 멈춥니다. 이 핸들을 정리할 때 다시 올립니다.
+            if st.upload.is_some() {
+                st.begin_change();
+            }
             // 열린 세션은 옛 경로로 확정되므로 버리고 정리 때 새 경로로 올립니다.
             if st.stream.is_some() {
                 st.drop_stream();
@@ -2127,6 +2443,11 @@ impl Vfs {
                 *node.path.lock() = to.clone();
                 nodes.insert(to.clone(), node);
             }
+        }
+        if let Some(store) = &s.store
+            && let Err(e) = store.journal_move(from, to)
+        {
+            tracing::warn!(%from, %to, error = %e, "업로드 저널 경로 갱신 실패");
         }
         s.meta.invalidate(from);
         s.meta.invalidate(to);
@@ -2148,9 +2469,9 @@ impl Vfs {
     /// 핸들 정리. `delete`면 원격에서 삭제합니다. 마지막 핸들이면 실시간 모드는 변경분을 지금 원격에
     /// 반영하고 돌아오며, 백그라운드 모드는 업로드를 예약합니다.
     pub fn cleanup(&self, h: &FileHandle, delete: bool) -> Result<()> {
-        let remaining = h.node.opens.fetch_sub(1, Ordering::SeqCst) - 1;
+        let last = h.detach();
         let result = if delete { self.delete_node(h) } else { Ok(()) };
-        if remaining == 0 {
+        if last {
             self.settle(&h.node);
         }
         result
@@ -2158,7 +2479,14 @@ impl Vfs {
 
     /// 핸들 해제. Cleanup 뒤 페이징 쓰기로 다시 변경된 내용이 있으면 반영합니다.
     /// 정리 단계의 커밋이 실패해 백그라운드 재시도를 예약했으면 여기서 다시 기다리지 않습니다.
+    ///
+    /// 공유 위반처럼 커널이 열기를 거절한 핸들은 Cleanup 없이 여기로 바로 옵니다. 그 핸들도 열린 수에서
+    /// 빼야 이후 저장분이 업로드됩니다.
     pub fn close(&self, h: &FileHandle) {
+        if h.detach() {
+            self.settle(&h.node);
+            return;
+        }
         if h.node.opens.load(Ordering::SeqCst) != 0 {
             return;
         }
@@ -2429,30 +2757,14 @@ fn read_staged(staged: &NamedTempFile, size: u64, offset: u64, buf: &mut [u8]) -
 #[cfg(test)]
 mod tests;
 
-/// `이름 (ExpanDrv 충돌 2026-11-06 153012).확장자` 형태의 충돌 사본 경로(UTC)
+/// `이름 (ExpanDrv 충돌 2026-11-06 153012).확장자` 형태의 충돌 사본 경로(지역 시각)
 fn conflict_path(path: &RemotePath, now: SystemTime) -> Result<RemotePath> {
     let name = path.name().unwrap_or_default();
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => name.split_at(i),
         _ => (name, ""),
     };
-    let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // 유닉스 일수를 그레고리력 날짜로 바꿉니다(H. Hinnant civil_from_days).
-    let z = days + 719_468;
-    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    let stamp = format!(
-        "{y:04}-{m:02}-{d:02} {:02}{:02}{:02}",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    );
+    let stamp = chrono::DateTime::<chrono::Local>::from(now).format("%Y-%m-%d %H%M%S");
     let parent = path.parent().unwrap_or_else(RemotePath::root);
     parent.join(&format!("{stem} (ExpanDrv 충돌 {stamp}){ext}"))
 }

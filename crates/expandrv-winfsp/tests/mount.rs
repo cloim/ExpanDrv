@@ -77,6 +77,77 @@ fn network_share_mounts_as_remote_drive() {
     assert!(root.path().join("Flux1.D").is_dir() && !root.path().join("새 폴더").exists());
 }
 
+/// 다른 프로그램이 파일을 잡고 있어 열기가 거절된 뒤의 저장과, 파일을 연 채 드라이브를 해제한 경우
+#[test]
+fn rejected_open_and_unmount_with_open_file_keep_data() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    if runtime::runtime_dll().is_none() {
+        eprintln!("WinFsp 런타임 미설치: 건너뜀");
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for network_share in [None, Some("ExpanDrvShareTest".to_owned())] {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("doc.txt"), b"one").unwrap();
+        fs::write(root.path().join("open.txt"), b"original").unwrap();
+        let vfs = Arc::new(
+            Vfs::new(
+                Arc::new(LocalBackend::new(root.path()).unwrap()),
+                rt.handle().clone(),
+                VfsOptions::new(staging.path().to_owned()),
+            )
+            .unwrap(),
+        );
+        let mount_point = free_drive();
+        let drive = MountedDrive::mount(
+            vfs.clone(),
+            &MountOptions {
+                mount_point: mount_point.clone(),
+                label: "ExpanDrvShare".into(),
+                file_info_timeout_ms: 1000,
+                serial: 3,
+                network_share,
+            },
+        )
+        .unwrap();
+        let doc = PathBuf::from(format!("{mount_point}\\doc.txt"));
+        {
+            let _exclusive = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&doc)
+                .unwrap();
+            let rejected = fs::File::open(&doc).unwrap_err();
+            assert_eq!(rejected.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        }
+        // 실시간 모드는 닫기까지 끝나면 원격에도 반영되어 있어야 합니다.
+        fs::write(&doc, b"second").unwrap();
+        assert_eq!(fs::read(root.path().join("doc.txt")).unwrap(), b"second");
+        assert_eq!(vfs.pending_uploads(), 0);
+
+        let mut open = fs::OpenOptions::new()
+            .write(true)
+            .open(format!("{mount_point}\\open.txt"))
+            .unwrap();
+        open.write_all(b"EDIT").unwrap();
+        open.sync_all().unwrap();
+        drop(drive);
+        vfs.detach();
+        vfs.sync(Duration::from_secs(10)).unwrap();
+        drop(open);
+        assert_eq!(fs::read(root.path().join("open.txt")).unwrap(), b"original");
+        let copy = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("open (ExpanDrv 충돌 "))
+            .expect("쓰던 내용의 사본");
+        assert_eq!(fs::read(copy).unwrap(), b"EDITinal");
+    }
+}
+
 #[test]
 fn local_backend_mount_end_to_end() {
     if runtime::runtime_dll().is_none() {

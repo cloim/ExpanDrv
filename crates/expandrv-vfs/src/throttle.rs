@@ -75,7 +75,7 @@ impl UploadSession for ThrottledUpload {
     async fn flush(&mut self) -> Result<()> {
         self.inner.flush().await
     }
-    async fn finish(self: Box<Self>) -> Result<Entry> {
+    async fn finish(self: Box<Self>) -> Result<Option<Entry>> {
         self.inner.finish().await
     }
     async fn abort(self: Box<Self>) {
@@ -122,11 +122,11 @@ impl Backend for Throttled {
         }
         Ok(data)
     }
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         if let Some(b) = &self.up {
             b.take(source.len()).await;
         }
-        self.inner.write(path, source).await
+        self.inner.put(path, source).await
     }
     async fn begin_upload(
         &self,

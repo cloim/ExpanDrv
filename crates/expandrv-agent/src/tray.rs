@@ -258,6 +258,11 @@ impl Tray {
                     "업로드 실패",
                     format!("{id}: {p}\n{error}\n백그라운드에서 다시 시도합니다"),
                 ),
+                TransferEvent::AuthFailed(error) => (
+                    NotificationKind::MountStatus,
+                    "인증 실패",
+                    format!("{id}: {error}\n인증을 고친 뒤 해제하고 다시 마운트하세요"),
+                ),
             };
             self.notice(kind, title, &body);
         }

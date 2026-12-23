@@ -148,7 +148,7 @@ impl FileSystemContext for ExpanFs {
         security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
-        let (real, entry) = self.vfs.stat(&parse(file_name)?).map_err(fsp)?;
+        let (real, entry) = self.vfs.kind(&parse(file_name)?).map_err(fsp)?;
         let mut fi = FileInfo::default();
         self.fill(&real, &entry, &mut fi);
         Ok(FileSecurity {

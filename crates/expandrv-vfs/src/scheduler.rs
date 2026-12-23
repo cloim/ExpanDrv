@@ -72,7 +72,7 @@ impl UploadSession for ScheduledUpload {
     async fn flush(&mut self) -> Result<()> {
         self.inner.flush().await
     }
-    async fn finish(self: Box<Self>) -> Result<Entry> {
+    async fn finish(self: Box<Self>) -> Result<Option<Entry>> {
         self.inner.finish().await
     }
     async fn abort(self: Box<Self>) {
@@ -121,9 +121,9 @@ impl Backend for Scheduled {
         let _permit = self.enter().await?;
         self.inner.read_range(path, offset, len).await
     }
-    async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {
+    async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         let _permit = self.enter().await?;
-        self.inner.write(path, source).await
+        self.inner.put(path, source).await
     }
     async fn begin_upload(
         &self,

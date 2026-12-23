@@ -156,6 +156,7 @@ fn cache_key(id: &str) -> Result<[u8; 32]> {
 /// 끝내지 못한 업로드는 멈추고 저널에 남겨 다음 마운트 때 이어 올립니다.
 fn release(id: &str, m: Mounted, tray: Option<crate::tray::Tray>) -> Result<()> {
     drop(m.drive);
+    m.vfs.detach();
     let pending = m.vfs.pending_uploads();
     if pending > 0 {
         tracing::info!(id, pending, "남은 업로드를 마치는 중");
