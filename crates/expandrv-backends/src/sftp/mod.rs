@@ -231,6 +231,8 @@ impl Backend for SftpBackend {
             sequential_transfer: true,
             streaming_upload: true,
             random_write: true,
+            slow_requests: false,
+            parallel_requests: 4,
         }
     }
 

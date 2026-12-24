@@ -295,6 +295,8 @@ impl Backend for WebDavBackend {
             sequential_transfer: false,
             streaming_upload: true,
             random_write: false,
+            slow_requests: false,
+            parallel_requests: 4,
         }
     }
 

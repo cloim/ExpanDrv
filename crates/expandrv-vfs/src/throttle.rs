@@ -75,6 +75,9 @@ impl UploadSession for ThrottledUpload {
     async fn flush(&mut self) -> Result<()> {
         self.inner.flush().await
     }
+    fn set_mtime(&mut self, mtime: SystemTime) {
+        self.inner.set_mtime(mtime);
+    }
     async fn finish(self: Box<Self>) -> Result<Option<Entry>> {
         self.inner.finish().await
     }
@@ -127,6 +130,17 @@ impl Backend for Throttled {
             b.take(source.len()).await;
         }
         self.inner.put(path, source).await
+    }
+    async fn put_with_mtime(
+        &self,
+        path: &RemotePath,
+        source: WriteSource,
+        mtime: Option<SystemTime>,
+    ) -> Result<Option<Entry>> {
+        if let Some(b) = &self.up {
+            b.take(source.len()).await;
+        }
+        self.inner.put_with_mtime(path, source, mtime).await
     }
     async fn begin_upload(
         &self,

@@ -1156,6 +1156,8 @@ impl Backend for FtpBackend {
             sequential_transfer: true,
             streaming_upload: true,
             random_write: false,
+            slow_requests: false,
+            parallel_requests: 4,
         }
     }
 

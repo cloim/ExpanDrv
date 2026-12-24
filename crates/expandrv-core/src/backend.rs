@@ -79,6 +79,10 @@ pub trait UploadSession: Send {
     /// 지금까지 보낸 데이터가 원격에 수락될 때까지 기다립니다(FlushFileBuffers 대응).
     async fn flush(&mut self) -> Result<()>;
 
+    /// 확정할 때 함께 기록할 수정 시각을 알려 줍니다. 확정 요청에 시각을 실을 수 있는 백엔드만 구현합니다.
+    /// 반영 여부는 `finish`가 돌려준 항목의 `modified`로 확인합니다.
+    fn set_mtime(&mut self, _mtime: SystemTime) {}
+
     /// 대상 경로에 확정합니다. 확정 응답에 속성이 없으면 다시 조회하지 않고 `None`을 돌려줍니다.
     async fn finish(self: Box<Self>) -> Result<Option<Entry>>;
 
@@ -120,6 +124,11 @@ pub struct Capabilities {
     pub streaming_upload: bool,
     /// 스트리밍 세션이 임의 오프셋 쓰기를 받는지 여부. false면 순차 쓰기만 스트리밍합니다.
     pub random_write: bool,
+    /// 요청 하나하나가 느린 원격인지 여부. true면 VFS가 방금 올린 파일의 시각 변경을 뒤에서 보내고,
+    /// 백그라운드 모드에서 빈 파일을 먼저 만들지 않으며, 이어 읽는 작은 파일을 미리 받습니다.
+    pub slow_requests: bool,
+    /// 동시에 보낼 요청 수. 두 개는 항상 사용자 요청 몫으로 남기고 나머지를 백그라운드 작업이 씁니다.
+    pub parallel_requests: usize,
 }
 
 impl Default for Capabilities {
@@ -132,6 +141,8 @@ impl Default for Capabilities {
             sequential_transfer: false,
             streaming_upload: false,
             random_write: false,
+            slow_requests: false,
+            parallel_requests: 4,
         }
     }
 }
@@ -171,6 +182,17 @@ pub trait Backend: Send + Sync + 'static {
 
     /// 파일을 올립니다. 확정 응답에 속성이 없으면 다시 조회하지 않고 `None`을 돌려줍니다.
     async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>>;
+
+    /// 수정 시각을 함께 기록하며 파일을 올립니다. 한 요청으로 처리할 수 없는 백엔드는 시각을 무시하며,
+    /// 반영 여부는 돌려준 항목의 `modified`로 확인합니다.
+    async fn put_with_mtime(
+        &self,
+        path: &RemotePath,
+        source: WriteSource,
+        _mtime: Option<SystemTime>,
+    ) -> Result<Option<Entry>> {
+        self.put(path, source).await
+    }
 
     /// 파일을 올리고 확정된 항목을 돌려줍니다.
     async fn write(&self, path: &RemotePath, source: WriteSource) -> Result<Entry> {

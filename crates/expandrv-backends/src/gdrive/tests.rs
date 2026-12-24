@@ -196,6 +196,7 @@ struct Session {
     name: String,
     parent: String,
     data: Vec<u8>,
+    modified: Option<String>,
 }
 
 #[derive(Default)]
@@ -207,6 +208,8 @@ struct MockState {
     /// 다음 API 요청 하나를 401로 거부합니다(토큰 만료 흉내).
     reject_next: bool,
     log: Vec<String>,
+    /// 업로드 요청을 받은 뒤 처리하기까지의 시간
+    upload_delay: Duration,
     base: String,
 }
 
@@ -328,6 +331,13 @@ impl MockState {
                         .split_once('-')
                         .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
                         .unwrap();
+                    if a >= f.data.len() {
+                        return Resp {
+                            status: 416,
+                            headers: vec![],
+                            body: vec![],
+                        };
+                    }
                     let b = b.min(f.data.len() - 1);
                     return Resp {
                         status: 206,
@@ -439,9 +449,10 @@ impl MockState {
                 meta["parents"][0].as_str().unwrap().to_owned(),
             ),
         };
+        let modified = meta["modifiedTime"].as_str().map(str::to_owned);
         match data {
             Some(data) => {
-                let f = self.commit(target, &name, &parent, data);
+                let f = self.commit(target, &name, &parent, data, modified);
                 json_resp(200, Self::meta(&f))
             }
             None => {
@@ -454,6 +465,7 @@ impl MockState {
                         name,
                         parent,
                         data: Vec::new(),
+                        modified,
                     },
                 );
                 Resp {
@@ -474,6 +486,7 @@ impl MockState {
         name: &str,
         parent: &str,
         data: Vec<u8>,
+        modified: Option<String>,
     ) -> MockFile {
         let id = match target {
             Some(id) => id,
@@ -482,6 +495,9 @@ impl MockState {
         // 실제 Drive처럼 휴지통에 있는 파일도 ID로 고칠 수 있습니다.
         let f = self.files.iter_mut().find(|f| f.id == id).unwrap();
         f.data = data;
+        if let Some(m) = modified {
+            f.modified = m;
+        }
         f.clone()
     }
 
@@ -516,7 +532,7 @@ impl MockState {
             Some(t) => {
                 assert_eq!(t, s.data.len());
                 let s = self.sessions.remove(&sid).unwrap();
-                let f = self.commit(s.target, &s.name, &s.parent, s.data);
+                let f = self.commit(s.target, &s.name, &s.parent, s.data, s.modified);
                 json_resp(200, Self::meta(&f))
             }
             None => Resp {
@@ -619,6 +635,10 @@ async fn mock() -> (GoogleDriveBackend, Arc<StdMutex<MockState>>) {
                 let Some(req) = read_req(&mut stream).await else {
                     return;
                 };
+                let delay = s.lock().unwrap().upload_delay;
+                if req.path.starts_with("/upload/") {
+                    tokio::time::sleep(delay).await;
+                }
                 let resp = s.lock().unwrap().handle(req);
                 let reason = if resp.status < 400 { "OK" } else { "ERR" };
                 let mut out = format!(
@@ -1119,4 +1139,184 @@ async fn hidden_workspace_files_are_never_overwritten_or_trashed() {
     let s = st.lock().unwrap();
     let d = s.files.iter().find(|f| f.id == doc).unwrap();
     assert!(!d.trashed && d.data.is_empty(), "문서는 그대로 남습니다");
+}
+
+/// 작은 파일은 내용과 수정 시각을 한 요청으로 올립니다. 세션을 먼저 연 큰 파일은 이름을 다시 찾지 않고 시각만 바꿉니다.
+#[tokio::test]
+async fn uploads_carry_the_modified_time() {
+    let (be, st) = mock().await;
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+    let new_file = UploadHint {
+        size: None,
+        new_file: true,
+    };
+    let requests = || st.lock().unwrap().log.len();
+    be.list(&RemotePath::root()).await.unwrap();
+
+    let before = requests();
+    let mut up = be.begin_upload(&p("/new.txt"), new_file).await.unwrap();
+    up.write(0, Bytes::from_static(b"abc")).await.unwrap();
+    up.set_mtime(mtime);
+    let e = up.finish().await.unwrap().unwrap();
+    assert_eq!(e.modified, Some(mtime));
+    assert_eq!(requests() - before, 1, "새 파일은 요청 하나로 끝납니다");
+
+    // 덮어쓰기와 한 번에 올리는 경로, 확정할 때 여는 세션도 시각을 함께 보냅니다.
+    let later = mtime + Duration::from_secs(60);
+    for size in [3, 6 * MIB] {
+        let source = WriteSource::Bytes(Bytes::from(vec![1u8; size]));
+        let e = be
+            .put_with_mtime(&p("/new.txt"), source, Some(later))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((e.size as usize, e.modified), (size, Some(later)));
+    }
+    assert_eq!(be.stat(&p("/new.txt")).await.unwrap().modified, Some(later));
+
+    let mut up = be.begin_upload(&p("/big.bin"), new_file).await.unwrap();
+    up.write(0, Bytes::from(vec![2u8; 9 * MIB])).await.unwrap();
+    up.set_mtime(mtime);
+    let e = up.finish().await.unwrap().unwrap();
+    assert_ne!(e.modified, Some(mtime), "이미 연 세션에는 실을 수 없습니다");
+    let before = requests();
+    be.set_mtime(&p("/big.bin"), mtime).await.unwrap();
+    assert_eq!(requests() - before, 1);
+    assert_eq!(be.stat(&p("/big.bin")).await.unwrap().modified, Some(mtime));
+}
+
+/// 목록에서 알아낸 ID로 바로 읽고, 그 파일이 바뀌거나 사라졌으면 이름으로 다시 찾습니다.
+#[tokio::test]
+async fn listed_files_are_read_without_a_lookup() {
+    let (be, st) = mock().await;
+    let old = st.lock().unwrap().add("a.txt", "root", false, b"old");
+    let requests = || st.lock().unwrap().log.len();
+    be.list(&RemotePath::root()).await.unwrap();
+    let before = requests();
+    assert_eq!(
+        &be.read_range(&p("/a.txt"), 0, 9).await.unwrap()[..],
+        b"old"
+    );
+    assert!(be.read_range(&p("/a.txt"), 3, 9).await.unwrap().is_empty());
+    assert_eq!(requests() - before, 2);
+
+    // 다른 곳에서 지우고 같은 이름으로 다시 만든 파일
+    {
+        let mut st = st.lock().unwrap();
+        st.files.retain(|f| f.id != old);
+        st.add("a.txt", "root", false, b"new");
+    }
+    assert_eq!(
+        &be.read_range(&p("/a.txt"), 0, 9).await.unwrap()[..],
+        b"new"
+    );
+
+    // 이 드라이브에서 옮기거나 지운 파일의 ID는 남기지 않습니다.
+    be.rename(&p("/a.txt"), &p("/b.txt"), false).await.unwrap();
+    assert!(matches!(
+        be.read_range(&p("/a.txt"), 0, 9).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        &be.read_range(&p("/b.txt"), 0, 9).await.unwrap()[..],
+        b"new"
+    );
+    be.delete(&p("/b.txt"), EntryKind::File).await.unwrap();
+    assert!(matches!(
+        be.read_range(&p("/b.txt"), 0, 9).await,
+        Err(Error::NotFound)
+    ));
+}
+
+/// 올리다 그만둔 새 파일도 서버에는 생길 수 있습니다. 같은 이름을 다루는 다음 작업은 그 결과를 기다려
+/// 파일을 둘로 만들거나 지운 파일을 되살리지 않습니다.
+#[tokio::test]
+async fn abandoned_creation_never_duplicates_or_resurrects() {
+    let dir = tempfile::tempdir().unwrap();
+    let large = dir.path().join("large.bin");
+    let content: Vec<u8> = (0..CHUNK + 1000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&large, &content).unwrap();
+    let small = || WriteSource::Bytes(Bytes::from_static(b"first"));
+    let big = || WriteSource::File {
+        path: large.clone(),
+        size: content.len() as u64,
+    };
+    for first in [small(), big()] {
+        for delete in [false, true] {
+            let (be, st) = mock().await;
+            st.lock().unwrap().upload_delay = Duration::from_millis(300);
+            let (b, src) = (be.clone(), first.clone());
+            let upload = tokio::spawn(async move { b.put(&p("/a.bin"), src).await });
+            // 파일을 만드는 마지막 요청이 서버에 닿은 뒤 응답 전에 그만둡니다.
+            while be.inner.creating.lock().unwrap().is_empty() {
+                assert!(!upload.is_finished());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            upload.abort();
+            assert!(upload.await.unwrap_err().is_cancelled());
+            if delete {
+                be.delete(&p("/a.bin"), EntryKind::File).await.unwrap();
+            } else {
+                be.put(
+                    &p("/a.bin"),
+                    WriteSource::Bytes(Bytes::from_static(b"second")),
+                )
+                .await
+                .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let st = st.lock().unwrap();
+            let left: Vec<&[u8]> = st
+                .files
+                .iter()
+                .filter(|f| f.name == "a.bin" && !f.trashed)
+                .map(|f| &f.data[..])
+                .collect();
+            if delete {
+                assert!(left.is_empty());
+            } else {
+                assert_eq!(left, [b"second"]);
+            }
+        }
+    }
+}
+
+/// 디스크에 있는 작은 파일은 한 요청으로, 큰 새 파일은 내용이 온전하게 올립니다.
+#[tokio::test]
+async fn files_on_disk_are_uploaded_whole() {
+    let (be, st) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    be.list(&RemotePath::root()).await.unwrap();
+    for (i, size) in [
+        0,
+        1,
+        MULTIPART_MAX,
+        MULTIPART_MAX + 1,
+        CHUNK,
+        CHUNK + 1,
+        2 * CHUNK,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let content: Vec<u8> = (0..size).map(|n| (n % 253) as u8).collect();
+        let local = dir.path().join("src");
+        std::fs::write(&local, &content).unwrap();
+        let path = p(&format!("/{i}"));
+        let before = st.lock().unwrap().log.len();
+        let source = WriteSource::File {
+            path: local,
+            size: size as u64,
+        };
+        let entry = be.put(&path, source).await.unwrap().unwrap();
+        assert_eq!(entry.size, size as u64);
+        let st = st.lock().unwrap();
+        let sent = st.log[before..].iter().filter(|l| l.contains("/upload/"));
+        if size <= MULTIPART_MAX {
+            assert_eq!(sent.count(), 1);
+        }
+        let stored = st.files.iter().find(|f| f.name == i.to_string()).unwrap();
+        assert!(stored.data == content, "{size}바이트 내용이 다릅니다");
+    }
 }
