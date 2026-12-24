@@ -73,7 +73,7 @@ const MAX_PENDING_CHANGES: usize = 10_000;
 const STREAM_WINDOW: usize = 16 << 20;
 /// 닫기 단계의 커밋이 실패한 뒤 백그라운드 재시도까지 기다리는 시간
 const COMMIT_RETRY_DELAY: Duration = Duration::from_secs(2);
-/// 동시에 열어 두는 실시간 업로드 세션 수. 세션은 연결 슬롯을 쥐므로 조회용 슬롯을 남깁니다.
+/// 동시에 열어 두는 실시간 업로드 세션 수의 하한. 세션은 연결 슬롯을 쥐므로 조회용 슬롯을 남깁니다.
 const STREAM_SLOTS: usize = 2;
 /// 이 시간 동안 쓰지 않은 읽기 블록은 메모리에서 비웁니다.
 const BLOCK_IDLE: Duration = Duration::from_secs(20);
@@ -294,6 +294,8 @@ struct NodeState {
     confirming: Option<u64>,
     /// 호출 프로그램의 쓰기 안에서 확정을 마쳤는지 여부. 이어지는 시각 설정은 기다리지 않게 합니다.
     just_committed: bool,
+    /// `local_only`지만 올리기 시작해 원격에 이미 생겼을 수 있는지 여부. 이름 변경과 삭제가 원격도 정리합니다.
+    maybe_remote: bool,
 }
 
 /// 업로드가 끝나지 않은 파일 수를 상태별로 나눈 값
@@ -818,6 +820,9 @@ impl Shared {
                     _ => None,
                 };
                 st.transferring = job.is_some();
+                if job.is_some() && st.local_only && s.backend.capabilities().slow_requests {
+                    st.maybe_remote = true;
+                }
                 job
             };
             let Some((path, source, mtime, recovered_base)) = job else {
@@ -926,6 +931,7 @@ impl Shared {
         st.transferring = false;
         st.confirming = None;
         st.just_committed = false;
+        st.maybe_remote = false;
         if let Some(stream) = st.stream.take() {
             stream.abort();
         }
@@ -1244,6 +1250,18 @@ impl Shared {
                     Err(e)
                 }
             };
+        }
+    }
+
+    /// 올리다 멈춘 새 파일이 원격에 이미 생겼으면 지웁니다. 연결이 끊겨 확인할 수 없으면 로컬 작업을 막지 않습니다.
+    fn remove_maybe_created(&self, path: &RemotePath) -> Result<()> {
+        match self.run(self.backend.delete(path, EntryKind::File)) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
+            Err(e) if offline(&e) => {
+                tracing::warn!(%path, error = %e, "올리다 멈춘 파일이 원격에 있는지 확인하지 못했습니다");
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -1624,6 +1642,7 @@ impl Shared {
                     local_only: false,
                     confirming: None,
                     just_committed: false,
+                    maybe_remote: false,
                     transferring: false,
                 }),
             });
@@ -1755,6 +1774,7 @@ impl Vfs {
         let disk = opts.disk_cache.as_ref().map(DiskCache::open).transpose()?;
         let [backend, background_backend, speculative_backend] = scheduler::schedule(backend);
         let metadata_epoch = backend.metadata_epoch();
+        let background_slots = scheduler::background_slots(&backend.capabilities());
         let s = Arc::new(Shared {
             backend,
             background_backend,
@@ -1771,8 +1791,8 @@ impl Vfs {
             ),
             nodes: Mutex::new(HashMap::new()),
             quota: Mutex::new(None),
-            uploads: Semaphore::new(opts.max_parallel_uploads.max(1)),
-            stream_slots: Arc::new(Semaphore::new(STREAM_SLOTS)),
+            uploads: Semaphore::new(opts.max_parallel_uploads.max(background_slots)),
+            stream_slots: Arc::new(Semaphore::new(background_slots.max(STREAM_SLOTS))),
             watched: Mutex::new(HashMap::new()),
             changes: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
@@ -2095,6 +2115,7 @@ impl Vfs {
                         transferring: false,
                         confirming: None,
                         just_committed: false,
+                        maybe_remote: false,
                     }),
                 })
             })
@@ -2133,8 +2154,8 @@ impl Vfs {
                 nodes.remove(path);
             }
         }
-        if kind == EntryKind::File && self.through() {
-            // 실시간 모드는 원격에 빈 파일을 먼저 만들지 않고 첫 쓰기나 닫기 때 한 번에 만듭니다.
+        if kind == EntryKind::File && (self.through() || s.backend.capabilities().slow_requests) {
+            // 원격에 빈 파일을 먼저 만들지 않고 첫 쓰기나 닫기 때 한 번에 만듭니다.
             // 파일마다 원격 왕복이 한 세트 줄고, 다 쓰지 않은 0바이트 파일이 원격에 먼저 보이지 않습니다.
             let now = SystemTime::now();
             let mut entry = Entry::file(path.name().unwrap_or_default(), 0);
@@ -2148,6 +2169,10 @@ impl Vfs {
                 st.local_only = true;
                 st.dirty = true;
                 st.base_etag = Some(NEVER_OVERWRITE.to_owned());
+                if !self.through() {
+                    // 원격에 흔적이 없으므로 올리기 전에 프로세스가 사라져도 다음 실행에서 이어 올리게 합니다.
+                    s.journal(path, &mut st);
+                }
             }
             s.meta.upsert_child(path, entry);
             return Ok(h);
@@ -2508,6 +2533,16 @@ impl Vfs {
         if !h.is_dir() && h.node.state.lock().local_only {
             return self.rename_local(h, &from, to, replace);
         }
+        // 원격에 아직 없는 새 파일은 원격의 이름 충돌 검사에 걸리지 않으므로 여기서 확인합니다.
+        if !replace
+            && let Some(node) = self.open_node(to)
+            && !Arc::ptr_eq(&node, &h.node)
+        {
+            let st = node.state.lock();
+            if st.local_only && !st.deleted {
+                return Err(Error::AlreadyExists);
+            }
+        }
 
         // 속성 확인 결과가 이름을 바꾼 뒤 옛 경로에 남지 않게 먼저 끝냅니다.
         s.wait_confirms(|p| p.starts_with(&from) || p == to);
@@ -2626,6 +2661,11 @@ impl Vfs {
             if st.stream.is_some() {
                 st.drop_stream();
             }
+            // 올리던 중이었으면 옛 이름으로 이미 생겼을 수 있습니다. 내용은 스테이징 파일에 그대로 있습니다.
+            if st.maybe_remote && from != to {
+                s.remove_maybe_created(from)?;
+                st.maybe_remote = false;
+            }
             st.entry.name = to.name().unwrap_or_default().to_owned();
         }
         {
@@ -2741,6 +2781,8 @@ impl Vfs {
         // 원격에 아직 없는 새 파일은 로컬 상태만 지웁니다.
         if !st.local_only {
             s.run(s.backend.delete(&path, h.node.kind))?;
+        } else if st.maybe_remote {
+            s.remove_maybe_created(&path)?;
         }
         st.staged = None;
         st.dirty = false;

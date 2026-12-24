@@ -1,4 +1,4 @@
-//! 백그라운드 원격 작업을 두 개로 제한해 사용자 요청에 연결 슬롯을 남깁니다.
+//! 백그라운드 원격 작업 수를 제한해 사용자 요청에 연결 슬롯을 두 개 남깁니다.
 use async_trait::async_trait;
 use bytes::Bytes;
 use expandrv_core::{
@@ -83,10 +83,17 @@ impl UploadSession for ScheduledUpload {
     }
 }
 
+/// 백엔드가 받는 동시 요청 가운데 백그라운드 작업이 쓸 수 있는 수
+pub(crate) fn background_slots(caps: &Capabilities) -> usize {
+    caps.parallel_requests.saturating_sub(2).max(1)
+}
+
 pub(crate) fn schedule(inner: Arc<dyn Backend>) -> [Arc<dyn Backend>; 3] {
+    let caps = inner.capabilities();
+    let background = background_slots(&caps);
     let budget = Arc::new(Budget {
-        all: Arc::new(Semaphore::new(4)),
-        background: Arc::new(Semaphore::new(2)),
+        all: Arc::new(Semaphore::new(background + 2)),
+        background: Arc::new(Semaphore::new(background)),
     });
     [(false, false), (true, false), (true, true)].map(|(background, speculative)| {
         Arc::new(Scheduled {

@@ -2562,6 +2562,151 @@ fn slow_back() -> Fixture {
     f
 }
 
+fn copy_in(f: &Fixture, name: &str, data: &[u8]) {
+    let h = f.vfs.create(&p(name), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, data, false, false).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+}
+
+/// 백그라운드 복사는 원격을 기다리지 않습니다. 그동안에도 파일은 보이고 읽을 수 있습니다.
+#[test]
+fn slow_remote_background_copy_does_not_wait() {
+    let f = slow_back();
+    f.backend.hold_write.store(true, Ordering::SeqCst);
+    f.vfs.list(&RemotePath::root()).unwrap();
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let h = f.vfs.create(&p("/a"), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, b"abc", false, false).unwrap();
+    f.vfs.set_mtime(&h, mtime).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    let h = f.vfs.create(&p("/empty"), EntryKind::File).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    assert!(remote_names(&f).is_empty());
+    assert_eq!(f.vfs.pending_uploads(), 2);
+
+    // 목록 캐시가 비워져도 아직 올리지 않은 파일이 사라져 보이지 않습니다.
+    f.vfs.refresh();
+    assert_eq!(f.vfs.list(&RemotePath::root()).unwrap().len(), 2);
+    let h = f.vfs.open(&p("/a")).unwrap();
+    let mut buf = [0; 8];
+    assert_eq!(f.vfs.read(&h, 0, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"abc");
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+
+    f.backend.hold_write.store(false, Ordering::SeqCst);
+    sync(&f);
+    assert_eq!(remote(&f, "a"), b"abc");
+    assert_eq!(remote(&f, "empty"), b"");
+    let meta = std::fs::metadata(f.root.path().join("a")).unwrap();
+    assert_eq!(meta.modified().unwrap(), mtime);
+    assert_eq!(staging_files(&f), 0);
+}
+
+/// 올리는 중인 새 파일의 이름을 바꾸거나 지우면 원격에 이미 생긴 파일도 남지 않습니다.
+#[test]
+fn renaming_or_deleting_during_creation_leaves_no_remote_copy() {
+    for delete in [false, true] {
+        let f = slow_back();
+        f.backend.hold_reply.store(true, Ordering::SeqCst);
+        copy_in(&f, "/a", b"abc");
+        wait_until(|| remote_names(&f).contains(&"a".to_owned()));
+        let h = f.vfs.open(&p("/a")).unwrap();
+        if !delete {
+            f.vfs.rename(&h, &p("/b"), false).unwrap();
+        }
+        f.backend.hold_reply.store(false, Ordering::SeqCst);
+        f.vfs.cleanup(&h, delete).unwrap();
+        f.vfs.close(&h);
+        sync(&f);
+        if delete {
+            assert!(remote_names(&f).is_empty());
+            assert!(matches!(f.vfs.stat(&p("/a")), Err(Error::NotFound)));
+        } else {
+            assert_eq!(remote_names(&f), ["b"]);
+            assert_eq!(remote(&f, "b"), b"abc");
+        }
+    }
+}
+
+/// 연결이 끊긴 동안에도 아직 올리지 못한 새 파일은 지울 수 있습니다.
+#[test]
+fn pending_new_file_can_be_deleted_offline() {
+    let f = slow_back();
+    f.vfs.list(&RemotePath::root()).unwrap();
+    f.backend.offline.store(true, Ordering::SeqCst);
+    copy_in(&f, "/a", b"abc");
+    let h = f.vfs.open(&p("/a")).unwrap();
+    f.vfs.cleanup(&h, true).unwrap();
+    f.vfs.close(&h);
+    assert_eq!(f.vfs.pending_uploads(), 0);
+    f.backend.offline.store(false, Ordering::SeqCst);
+    sync(&f);
+    assert!(remote_names(&f).is_empty());
+}
+
+/// 아직 올리지 않은 새 파일도 이름 변경의 충돌 검사에 걸려야 합니다. 걸리지 않으면 내용을 잃습니다.
+#[test]
+fn rename_does_not_replace_a_pending_new_file() {
+    let f = slow_back();
+    std::fs::write(f.root.path().join("old"), b"old").unwrap();
+    f.backend.hold_write.store(true, Ordering::SeqCst);
+    copy_in(&f, "/new", b"new");
+    let h = f.vfs.open(&p("/old")).unwrap();
+    assert!(matches!(
+        f.vfs.rename(&h, &p("/new"), false),
+        Err(Error::AlreadyExists)
+    ));
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    f.backend.hold_write.store(false, Ordering::SeqCst);
+    sync(&f);
+    assert_eq!(remote(&f, "new"), b"new");
+    assert_eq!(remote(&f, "old"), b"old");
+}
+
+/// 올리기 전에 앱이 꺼져도 저널에 남은 새 파일을 다음 실행에서 올립니다.
+#[test]
+fn pending_new_files_survive_a_crash() {
+    let f = slow_back();
+    f.backend.hold_write.store(true, Ordering::SeqCst);
+    for i in 0..5 {
+        copy_in(&f, &format!("/{i}"), format!("data {i}").as_bytes());
+    }
+    assert!(remote_names(&f).is_empty());
+    let (f, vfs) = restart(f, true);
+    f.backend.hold_write.store(false, Ordering::SeqCst);
+    vfs.sync(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_names(&f), ["0", "1", "2", "3", "4"]);
+    for i in 0..5 {
+        assert_eq!(remote(&f, &i.to_string()), format!("data {i}").as_bytes());
+    }
+}
+
+/// 백엔드가 허용하는 만큼 동시에 올리고, 사용자 요청 몫은 남깁니다.
+#[test]
+fn background_uploads_use_the_backend_parallelism() {
+    let f = slow_back();
+    f.backend.parallel_requests.store(5, Ordering::SeqCst);
+    let vfs = Vfs::new(f.backend.clone(), f._rt.handle().clone(), f.opts.clone()).unwrap();
+    f.backend.hold_write.store(true, Ordering::SeqCst);
+    for i in 0..6 {
+        let h = vfs.create(&p(&format!("/{i}")), EntryKind::File).unwrap();
+        vfs.write(&h, 0, b"x", false, false).unwrap();
+        vfs.cleanup(&h, false).unwrap();
+        vfs.close(&h);
+    }
+    wait_until(|| f.backend.started_writes.load(Ordering::SeqCst) == 3);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(f.backend.started_writes.load(Ordering::SeqCst), 3);
+    f.backend.hold_write.store(false, Ordering::SeqCst);
+    vfs.sync(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_names(&f).len(), 6);
+}
+
 /// 작은 파일을 이름 순서로 이어 읽으면 다음 파일을 미리 받습니다. 하나만 열거나 순서 없이 열면 받지 않습니다.
 #[test]
 fn small_files_read_in_order_are_fetched_ahead() {
