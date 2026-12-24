@@ -72,6 +72,9 @@ impl UploadSession for ScheduledUpload {
     async fn flush(&mut self) -> Result<()> {
         self.inner.flush().await
     }
+    fn set_mtime(&mut self, mtime: SystemTime) {
+        self.inner.set_mtime(mtime);
+    }
     async fn finish(self: Box<Self>) -> Result<Option<Entry>> {
         self.inner.finish().await
     }
@@ -124,6 +127,15 @@ impl Backend for Scheduled {
     async fn put(&self, path: &RemotePath, source: WriteSource) -> Result<Option<Entry>> {
         let _permit = self.enter().await?;
         self.inner.put(path, source).await
+    }
+    async fn put_with_mtime(
+        &self,
+        path: &RemotePath,
+        source: WriteSource,
+        mtime: Option<SystemTime>,
+    ) -> Result<Option<Entry>> {
+        let _permit = self.enter().await?;
+        self.inner.put_with_mtime(path, source, mtime).await
     }
     async fn begin_upload(
         &self,

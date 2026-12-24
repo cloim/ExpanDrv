@@ -198,6 +198,8 @@ struct Shared {
     /// 원격에는 확정했고 서버가 기록한 속성을 확인하는 중인 파일
     confirms: Mutex<HashMap<RemotePath, Confirm>>,
     next_confirm: AtomicU64,
+    /// 뒤에서 보내는 중인 시각 변경. 같은 파일의 다음 원격 변경은 이 요청이 끝난 뒤에 보냅니다.
+    times: Mutex<HashMap<RemotePath, Confirm>>,
 }
 
 /// 확정한 파일의 속성 확인. `done`은 확인이 끝나거나 취소되면 닫힙니다.
@@ -280,6 +282,8 @@ struct NodeState {
     transferring: bool,
     /// 확정한 뒤 `entry`를 서버가 기록한 속성으로 바꿀 확인 작업
     confirming: Option<u64>,
+    /// 호출 프로그램의 쓰기 안에서 확정을 마쳤는지 여부. 이어지는 시각 설정은 기다리지 않게 합니다.
+    just_committed: bool,
 }
 
 /// 업로드가 끝나지 않은 파일 수를 상태별로 나눈 값
@@ -316,7 +320,8 @@ struct StreamState {
 enum StreamCmd {
     Write(u64, Bytes, OwnedSemaphorePermit),
     Flush(oneshot::Sender<Result<()>>),
-    Finish(oneshot::Sender<Result<Option<Entry>>>),
+    /// 확정합니다. 시각이 있으면 함께 기록할 수정 시각입니다.
+    Finish(Option<SystemTime>, oneshot::Sender<Result<Option<Entry>>>),
     Abort,
 }
 
@@ -367,13 +372,18 @@ async fn pump_stream(
                 };
                 let _ = reply.send(r);
             }
-            StreamCmd::Finish(reply) => {
+            StreamCmd::Finish(mtime, reply) => {
                 let r = match &error {
                     Some(e) => {
                         session.abort().await;
                         Err(clone_error(e))
                     }
-                    None => session.finish().await,
+                    None => {
+                        if let Some(m) = mtime {
+                            session.set_mtime(m);
+                        }
+                        session.finish().await
+                    }
                 };
                 let _ = reply.send(r);
                 return;
@@ -385,6 +395,25 @@ async fn pump_stream(
         }
     }
     session.abort().await;
+}
+
+fn in_progress(
+    map: &Mutex<HashMap<RemotePath, Confirm>>,
+    wanted: impl Fn(&RemotePath) -> bool,
+) -> Vec<watch::Receiver<()>> {
+    map.lock()
+        .iter()
+        .filter(|(path, _)| wanted(path))
+        .map(|(_, c)| c.done.clone())
+        .collect()
+}
+
+async fn all_done(pending: Vec<watch::Receiver<()>>) -> Result<()> {
+    for mut done in pending {
+        // 보내는 쪽이 사라지면 끝난 것입니다.
+        while done.changed().await.is_ok() {}
+    }
+    Ok(())
 }
 
 /// 잠금을 잡습니다. tokio 작업 스레드에서 잠금이 바쁘면 그 스레드를 런타임에 돌려준 뒤 기다립니다.
@@ -448,6 +477,7 @@ impl NodeState {
             h.abort();
         }
         self.transferring = false;
+        self.just_committed = false;
         self.generation += 1;
         if !self.dirty {
             self.base_etag = Some(version(&self.entry));
@@ -774,6 +804,7 @@ impl Shared {
             };
             let mut conflict = None;
             let result = async {
+                all_done(in_progress(&s.times, |p| *p == path)).await?;
                 // 복구 업로드인데 그사이 원격이 바뀌었으면 덮어쓰지 않고 충돌 사본으로 올립니다.
                 let mut target = path.clone();
                 let mut remote_kept = None;
@@ -789,9 +820,14 @@ impl Shared {
                         Err(e) => return Err(e),
                     }
                 }
-                let mut e = s.background_backend.write(&target, source).await?;
+                let mtime = mtime.filter(|_| s.backend.capabilities().set_mtime);
+                let backend = &s.background_backend;
+                let mut e = match backend.put_with_mtime(&target, source, mtime).await? {
+                    Some(e) => e,
+                    None => backend.stat(&target).await?,
+                };
                 s.mark_alive();
-                if let Some(m) = mtime.filter(|_| s.backend.capabilities().set_mtime) {
+                if let Some(m) = mtime.filter(|m| e.modified != Some(*m)) {
                     s.background_backend.set_mtime(&target, m).await?;
                     e.modified = Some(m);
                     e.etag = None;
@@ -867,6 +903,7 @@ impl Shared {
         st.local_only = false;
         st.transferring = false;
         st.confirming = None;
+        st.just_committed = false;
         if let Some(stream) = st.stream.take() {
             stream.abort();
         }
@@ -928,23 +965,54 @@ impl Shared {
 
     /// `wanted`에 해당하는 파일의 속성 확인이 끝날 때까지 기다립니다.
     fn wait_confirms(&self, wanted: impl Fn(&RemotePath) -> bool) {
-        let pending: Vec<watch::Receiver<()>> = self
-            .confirms
-            .lock()
-            .iter()
-            .filter(|(path, _)| wanted(path))
-            .map(|(_, c)| c.done.clone())
-            .collect();
-        if pending.is_empty() {
-            return;
+        let pending = in_progress(&self.confirms, wanted);
+        if !pending.is_empty() {
+            let _ = self.run(all_done(pending));
         }
-        let _ = self.run(async {
-            for mut done in pending {
-                // 보내는 쪽이 사라지면 끝난 것입니다.
-                while done.changed().await.is_ok() {}
+    }
+
+    /// 방금 올린 파일의 시각 변경을 뒤에서 보냅니다. 내용은 이미 확정했으므로 실패해도 다시 올리지 않습니다.
+    fn set_time_later(self: &Arc<Self>, path: &RemotePath, mtime: SystemTime) {
+        let id = self.next_confirm.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, done) = watch::channel(());
+        self.times.lock().insert(path.clone(), Confirm { id, done });
+        let (s, path) = (self.clone(), path.clone());
+        self.spawn_background(async move {
+            let sent = s.background_backend.set_mtime(&path, mtime);
+            let result = tokio::time::timeout(s.opts.op_timeout, sent)
+                .await
+                .unwrap_or(Err(Error::Timeout));
+            if let Err(e) = result {
+                tracing::warn!(%path, error = %e, "수정 시각 반영 실패");
+                s.meta.invalidate(&path);
             }
-            Ok(())
+            let mut times = s.times.lock();
+            if times.get(&path).is_some_and(|t| t.id == id) {
+                times.remove(&path);
+            }
+            drop(tx);
         });
+    }
+
+    /// `wanted`에 해당하는 파일에 보낸 시각 변경이 끝날 때까지 기다립니다.
+    fn wait_times(&self, wanted: impl Fn(&RemotePath) -> bool) {
+        let pending = in_progress(&self.times, wanted);
+        if !pending.is_empty() {
+            let _ = self.run(all_done(pending));
+        }
+    }
+
+    /// 원격 목록과 비교하지 않을 `dir`의 파일 이름
+    fn unsettled(
+        &self,
+        map: &Mutex<HashMap<RemotePath, Confirm>>,
+        dir: &RemotePath,
+    ) -> Vec<String> {
+        map.lock()
+            .keys()
+            .filter(|p| p.parent().as_ref() == Some(dir))
+            .filter_map(|p| p.name().map(str::to_owned))
+            .collect()
     }
 
     /// 변경분을 업로드 저널에 기록합니다. 스테이징 파일이 바뀌었으면 기록을 갱신합니다.
@@ -1029,7 +1097,9 @@ impl Shared {
                 size: st.entry.size,
             };
             let stream = st.stream.take();
-            let mtime = st.pending_mtime;
+            let mtime = st
+                .pending_mtime
+                .filter(|_| self.backend.capabilities().set_mtime);
             let local = Entry {
                 etag: None,
                 ..st.entry.clone()
@@ -1042,11 +1112,13 @@ impl Shared {
             // 내용이 완성되었으므로 확정 중에 프로세스가 사라져도 다음 실행에서 이어 올리게 합니다.
             self.journal(&path, &mut st);
             drop(st);
+            // 앞서 보낸 시각 변경이 새 내용의 시각을 덮지 않게 합니다.
+            self.wait_times(|p| *p == path);
 
             let mut result = match stream {
                 Some(stream) => {
                     let (reply, wait) = oneshot::channel();
-                    match stream.tx.send(StreamCmd::Finish(reply)) {
+                    match stream.tx.send(StreamCmd::Finish(mtime, reply)) {
                         Ok(()) => self.run(async { wait.await.unwrap_or(Err(Error::Cancelled)) }),
                         Err(_) => Err(Error::Cancelled),
                     }
@@ -1057,10 +1129,14 @@ impl Shared {
                 if !matches!(e, Error::Cancelled) {
                     tracing::warn!(%path, error = %e, "실시간 업로드 확정 실패: 전체 업로드로 전환");
                 }
-                result = self.rt.block_on(self.backend.put(&path, full));
+                result = self
+                    .rt
+                    .block_on(self.backend.put_with_mtime(&path, full, mtime));
             }
             if let Ok(entry) = &mut result
-                && let Some(m) = mtime.filter(|_| self.backend.capabilities().set_mtime)
+                && let Some(m) = mtime
+                // 업로드에 시각을 함께 실은 백엔드에는 다시 요청하지 않습니다.
+                && entry.as_ref().is_none_or(|e| e.modified != Some(m))
             {
                 match self.run(self.backend.set_mtime(&path, m)) {
                     // 시각까지 정했으므로 서버에 다시 묻지 않습니다.
@@ -1123,6 +1199,7 @@ impl Shared {
                     tracing::debug!(%path, size = entry.size, "실시간 업로드 완료");
                     self.event(TransferEvent::Uploaded(path.clone()));
                     self.finalize_upload(&path, &mut st, entry);
+                    st.just_committed = from_caller;
                     if unconfirmed {
                         self.confirm_later(node, &path, &mut st);
                     }
@@ -1465,6 +1542,7 @@ impl Shared {
                     committing: false,
                     local_only: false,
                     confirming: None,
+                    just_committed: false,
                     transferring: false,
                 }),
             });
@@ -1518,6 +1596,8 @@ impl Shared {
             let Some(old) = self.meta.snapshot(&dir) else {
                 continue;
             };
+            // 목록을 받는 사이 끝난 시각 변경도 원격의 중간 상태로 봅니다.
+            let timing = self.unsettled(&self.times, &dir);
             let mut new = match self
                 .remote_read(self.background_backend.list(&dir), true)
                 .await
@@ -1533,13 +1613,7 @@ impl Shared {
                 }
             };
             self.refresh_metadata_epoch();
-            let confirming: Vec<String> = self
-                .confirms
-                .lock()
-                .keys()
-                .filter(|p| p.parent().as_ref() == Some(&dir))
-                .filter_map(|p| p.name().map(str::to_owned))
-                .collect();
+            let confirming = self.unsettled(&self.confirms, &dir);
             // 작업 중인 로컬 항목은 비교 기준을 유지하고 원격의 중간 상태를 가져오지 않습니다.
             // 노드 표와 상태 모두 기다리지 않으며 확정과의 경합은 replace_dir_if로 확인합니다.
             let mut ignored: Vec<String> = {
@@ -1558,6 +1632,8 @@ impl Shared {
                     .collect()
             };
             ignored.extend(confirming);
+            ignored.extend(timing);
+            ignored.extend(self.unsettled(&self.times, &dir));
             new.retain(|e| !ignored.contains(&e.name));
             new.extend(old.iter().filter(|e| ignored.contains(&e.name)).cloned());
             let diff = diff_listing(&dir, &old, &new);
@@ -1630,6 +1706,7 @@ impl Vfs {
             background: Mutex::new(Vec::new()),
             confirms: Mutex::new(HashMap::new()),
             next_confirm: AtomicU64::new(0),
+            times: Mutex::new(HashMap::new()),
             opts,
         });
         // 유휴 블록 정리 작업. VFS가 사라지면 멈춥니다.
@@ -1761,6 +1838,7 @@ impl Vfs {
             .store
             .as_ref()
             .and_then(|st| st.load_entry(path).ok().flatten());
+        s.wait_times(|p| p == path);
         match s.rt.block_on(s.remote_read(
             s.backend.stat(path),
             saved_dir.is_some() || saved_entry.is_some(),
@@ -1829,6 +1907,7 @@ impl Vfs {
             Some(l) => l,
             None => {
                 tracing::debug!(%path, "원격 폴더 목록 조회");
+                s.wait_times(|p| p.parent().as_ref() == Some(path));
                 let saved = s
                     .store
                     .as_ref()
@@ -1921,6 +2000,7 @@ impl Vfs {
                         local_only: false,
                         transferring: false,
                         confirming: None,
+                        just_committed: false,
                     }),
                 })
             })
@@ -1984,6 +2064,10 @@ impl Vfs {
         };
         s.meta.upsert_child(path, entry.clone());
         s.persist_entry(path, &entry);
+        if kind == EntryKind::Dir {
+            // 방금 만든 폴더는 비어 있으므로 첫 파일을 만들 때 목록을 다시 받지 않습니다.
+            s.meta.put_dir(path, Arc::new(Vec::new()));
+        }
         Ok(self.attach(path.clone(), entry))
     }
 
@@ -2273,7 +2357,13 @@ impl Vfs {
             st.pending_mtime = Some(mtime);
             st.entry.modified = Some(mtime);
         } else if s.backend.capabilities().set_mtime && !s.opts.read_only {
-            s.run(s.backend.set_mtime(&h.path(), mtime))?;
+            let path = h.path();
+            s.wait_times(|p| *p == path);
+            if st.just_committed && s.backend.capabilities().slow_requests {
+                s.set_time_later(&path, mtime);
+            } else {
+                s.run(s.backend.set_mtime(&path, mtime))?;
+            }
             st.entry.modified = Some(mtime);
             st.confirming = None;
             // 시각 변경 전의 버전 표식은 유효하지 않으며 다음 폴링에서 다시 확인합니다.
@@ -2321,6 +2411,7 @@ impl Vfs {
 
         // 속성 확인 결과가 이름을 바꾼 뒤 옛 경로에 남지 않게 먼저 끝냅니다.
         s.wait_confirms(|p| p.starts_with(&from) || p == to);
+        s.wait_times(|p| p.starts_with(&from) || p == to);
         // 바꿔 놓을 대상의 남은 업로드가 새 내용을 나중에 덮어쓰지 않게 먼저 멈춥니다.
         let replaced = self.open_node(to).filter(|n| !Arc::ptr_eq(n, &h.node));
         if let Some(node) = &replaced {
@@ -2541,6 +2632,7 @@ impl Vfs {
         self.writable()?;
         let s = &self.s;
         let path = h.path();
+        s.wait_times(|p| p.starts_with(&path));
         let mut st = h.node.state.lock();
         st.begin_change();
         if let Some(stream) = st.stream.take() {
@@ -2655,10 +2747,11 @@ impl Vfs {
                 })
                 .cloned()
                 .collect();
-            if pending.is_empty() {
+            let expired = Instant::now() >= deadline;
+            if pending.is_empty() && (expired || self.s.times.lock().is_empty()) {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            if expired {
                 let names: Vec<String> =
                     pending.iter().map(|n| n.path.lock().to_string()).collect();
                 return Err(Error::Protocol(format!(

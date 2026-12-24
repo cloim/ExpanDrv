@@ -8,6 +8,14 @@ mod performance;
 
 /// 지연, 오프라인, 실패와 호출 횟수를 흉내 내는 시험용 백엔드
 struct TestBackend {
+    /// 업로드에 수정 시각을 함께 기록하는 백엔드 흉내와 따로 보낸 시각 변경 수
+    mtime_on_upload: Arc<AtomicBool>,
+    mtime_calls: AtomicUsize,
+    /// 시각 변경을 뒤에서 보내는 백엔드 흉내와 그 요청을 붙잡아 두는 스위치
+    slow_requests: AtomicBool,
+    parallel_requests: AtomicUsize,
+    hold_mtime: AtomicBool,
+    list_calls: AtomicUsize,
     inner: LocalBackend,
     write_delay: Mutex<Duration>,
     /// 켜 둔 동안 전체 업로드가 원격에 쓰기 직전 또는 쓴 직후에 멈춥니다.
@@ -74,6 +82,11 @@ async fn held(hold: &AtomicBool) {
     }
 }
 
+fn with_mtime(mut entry: Entry, mtime: Option<SystemTime>) -> Entry {
+    entry.modified = mtime.or(entry.modified);
+    entry
+}
+
 /// 실패 주입과 계수를 더한 시험용 세션
 struct TestUpload {
     inner: Box<dyn UploadSession>,
@@ -82,6 +95,8 @@ struct TestUpload {
     rtt: Duration,
     bps: Arc<AtomicU64>,
     unconfirmed: Arc<AtomicBool>,
+    mtime_on_upload: Arc<AtomicBool>,
+    mtime: Option<SystemTime>,
     /// 아직 기다리지 않은 전송 시간. 짧은 대기를 모아 타이머 해상도 왜곡을 줄입니다.
     debt: Duration,
 }
@@ -110,7 +125,14 @@ impl UploadSession for TestUpload {
         // SFTP 기준 닫기, 교체, 조회 왕복 3회와 남은 전송 시간
         tokio::time::sleep(self.rtt * 3 + self.debt).await;
         let entry = self.inner.finish().await?;
-        Ok(entry.filter(|_| !self.unconfirmed.load(Ordering::SeqCst)))
+        Ok(entry
+            .filter(|_| !self.unconfirmed.load(Ordering::SeqCst))
+            .map(|e| with_mtime(e, self.mtime)))
+    }
+    fn set_mtime(&mut self, mtime: SystemTime) {
+        if self.mtime_on_upload.load(Ordering::SeqCst) {
+            self.mtime = Some(mtime);
+        }
     }
     async fn abort(self: Box<Self>) {
         self.inner.abort().await;
@@ -142,6 +164,8 @@ impl Backend for TestBackend {
             case_sensitive: self.case_sensitive.load(Ordering::SeqCst),
             sequential_transfer: self.sequential.load(Ordering::SeqCst),
             random_write: self.random_write.load(Ordering::SeqCst),
+            slow_requests: self.slow_requests.load(Ordering::SeqCst),
+            parallel_requests: self.parallel_requests.load(Ordering::SeqCst),
             ..self.inner.capabilities()
         }
     }
@@ -166,6 +190,7 @@ impl Backend for TestBackend {
         Ok(entry)
     }
     async fn list(&self, path: &RemotePath) -> Result<Vec<Entry>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
         let _connection = self.connections.acquire().await.unwrap();
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
         let delay = *self.metadata_delay.lock();
@@ -224,6 +249,16 @@ impl Backend for TestBackend {
         held(&self.hold_reply).await;
         Ok(written?.filter(|_| !self.unconfirmed.load(Ordering::SeqCst)))
     }
+    async fn put_with_mtime(
+        &self,
+        path: &RemotePath,
+        source: WriteSource,
+        mtime: Option<SystemTime>,
+    ) -> Result<Option<Entry>> {
+        let entry = self.put(path, source).await?;
+        let mtime = mtime.filter(|_| self.mtime_on_upload.load(Ordering::SeqCst));
+        Ok(entry.map(|e| with_mtime(e, mtime)))
+    }
     async fn begin_upload(
         &self,
         path: &RemotePath,
@@ -242,6 +277,8 @@ impl Backend for TestBackend {
             rtt,
             bps: self.net_bps.clone(),
             unconfirmed: self.unconfirmed.clone(),
+            mtime_on_upload: self.mtime_on_upload.clone(),
+            mtime: None,
             debt: Duration::ZERO,
         }))
     }
@@ -255,6 +292,8 @@ impl Backend for TestBackend {
         self.inner.delete(path, kind).await
     }
     async fn set_mtime(&self, path: &RemotePath, mtime: SystemTime) -> Result<()> {
+        self.mtime_calls.fetch_add(1, Ordering::SeqCst);
+        held(&self.hold_mtime).await;
         self.inner.set_mtime(path, mtime).await
     }
 }
@@ -283,6 +322,12 @@ fn fixture_with(tune: impl FnOnce(&mut VfsOptions)) -> Fixture {
         hold_reply: AtomicBool::new(false),
         hold_first_write: AtomicBool::new(false),
         unconfirmed: Arc::new(AtomicBool::new(false)),
+        mtime_on_upload: Arc::new(AtomicBool::new(false)),
+        mtime_calls: AtomicUsize::new(0),
+        slow_requests: AtomicBool::new(false),
+        parallel_requests: AtomicUsize::new(4),
+        hold_mtime: AtomicBool::new(false),
+        list_calls: AtomicUsize::new(0),
         hold_stat: AtomicBool::new(false),
         metadata_delay: Mutex::new(Duration::ZERO),
         metadata_calls: AtomicUsize::new(0),
@@ -2377,4 +2422,135 @@ mod live {
             None => eprintln!("EXPANDRV_TEST_WEBDAV_URL이 없어 건너뜁니다"),
         }
     }
+}
+
+/// 업로드에 수정 시각을 함께 기록한 백엔드에는 시각 변경을 따로 요청하지 않습니다.
+#[test]
+fn mtime_sent_with_the_upload_is_not_set_again() {
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for mode in [WriteMode::Through, WriteMode::Back] {
+        for supported in [true, false] {
+            for body in [&b"data"[..], b""] {
+                let f = fixture_with(|o| o.write_mode = mode);
+                f.backend.mtime_on_upload.store(supported, Ordering::SeqCst);
+                let h = f.vfs.create(&p("/a.txt"), EntryKind::File).unwrap();
+                f.vfs.write(&h, 0, body, false, false).unwrap();
+                f.vfs.set_size(&h, body.len() as u64, false).unwrap();
+                f.vfs.set_mtime(&h, mtime).unwrap();
+                f.vfs.cleanup(&h, false).unwrap();
+                f.vfs.close(&h);
+                sync(&f);
+                assert_eq!(remote(&f, "a.txt"), body);
+                assert_eq!(f.vfs.stat(&p("/a.txt")).unwrap().1.modified, Some(mtime));
+                assert_eq!(
+                    f.backend.mtime_calls.load(Ordering::SeqCst),
+                    usize::from(!supported),
+                    "{mode:?} {supported} {}",
+                    body.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn first_file_in_a_new_folder_needs_no_listing() {
+    let f = through();
+    let d = f.vfs.create(&p("/새 폴더"), EntryKind::Dir).unwrap();
+    f.vfs.cleanup(&d, false).unwrap();
+    f.vfs.close(&d);
+    let lists = f.backend.list_calls.load(Ordering::SeqCst);
+    let stats = f.backend.metadata_calls.load(Ordering::SeqCst);
+    let h = f.vfs.create(&p("/새 폴더/a.txt"), EntryKind::File).unwrap();
+    f.vfs.write(&h, 0, b"abc", false, false).unwrap();
+    f.vfs.cleanup(&h, false).unwrap();
+    f.vfs.close(&h);
+    assert_eq!(f.vfs.list(&p("/새 폴더")).unwrap().len(), 1);
+    assert_eq!(f.backend.list_calls.load(Ordering::SeqCst), lists);
+    assert_eq!(f.backend.metadata_calls.load(Ordering::SeqCst), stats);
+}
+
+/// 시각 변경이 느린 원격에서는 복사가 그 요청을 기다리지 않고, 같은 파일의 다음 변경은 그 뒤에 보냅니다.
+#[test]
+fn slow_mtime_change_runs_behind_the_copy_in_order() {
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let remote_time = |f: &Fixture, name: &str| {
+        let meta = std::fs::metadata(f.root.path().join(name)).unwrap();
+        meta.modified().unwrap()
+    };
+    // 시각 변경이 원격에 도착하지 못하게 붙잡은 채 복사를 끝냅니다.
+    let copy_held = |f: &Fixture| {
+        f.backend.slow_requests.store(true, Ordering::SeqCst);
+        f.backend.hold_mtime.store(true, Ordering::SeqCst);
+        let h = f.vfs.create(&p("/a"), EntryKind::File).unwrap();
+        f.vfs.set_size(&h, 3, false).unwrap();
+        f.vfs.write(&h, 0, b"abc", false, false).unwrap();
+        // 내용은 마지막 쓰기 안에서 확정되어 있어야 합니다.
+        assert_eq!(remote(f, "a"), b"abc");
+        f.vfs.set_mtime(&h, mtime).unwrap();
+        f.vfs.cleanup(&h, false).unwrap();
+        f.vfs.close(&h);
+        assert_eq!(f.vfs.stat(&p("/a")).unwrap().1.modified, Some(mtime));
+        assert_ne!(remote_time(f, "a"), mtime);
+    };
+    // 다음 동작이 시각 변경을 기다리는지 확인한 뒤 놓아줍니다.
+    let blocked_until_released = |f: &Fixture, action: &(dyn Fn() + Sync)| {
+        std::thread::scope(|scope| {
+            let running = scope.spawn(action);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!running.is_finished(), "시각 변경을 기다리지 않았습니다");
+            f.backend.hold_mtime.store(false, Ordering::SeqCst);
+            running.join().unwrap();
+        });
+    };
+
+    let f = through();
+    copy_held(&f);
+    blocked_until_released(&f, &|| sync(&f));
+    assert_eq!(remote_time(&f, "a"), mtime);
+
+    let f = through();
+    copy_held(&f);
+    blocked_until_released(&f, &|| {
+        let h = f.vfs.open(&p("/a")).unwrap();
+        f.vfs.rename(&h, &p("/b"), false).unwrap();
+        f.vfs.cleanup(&h, false).unwrap();
+        f.vfs.close(&h);
+    });
+    assert_eq!(remote_names(&f), ["b"]);
+    assert_eq!(remote_time(&f, "b"), mtime);
+
+    let f = through();
+    copy_held(&f);
+    blocked_until_released(&f, &|| {
+        let h = f.vfs.open(&p("/a")).unwrap();
+        f.vfs.cleanup(&h, true).unwrap();
+        f.vfs.close(&h);
+    });
+    assert!(remote_names(&f).is_empty());
+
+    let f = through();
+    copy_held(&f);
+    blocked_until_released(&f, &|| {
+        let h = f.vfs.open(&p("/a")).unwrap();
+        f.vfs.overwrite(&h).unwrap();
+        f.vfs.write(&h, 0, b"newer", false, false).unwrap();
+        f.vfs.cleanup(&h, false).unwrap();
+        f.vfs.close(&h);
+    });
+    assert_eq!(remote(&f, "a"), b"newer");
+    assert_ne!(remote_time(&f, "a"), mtime, "새 내용의 시각을 덮었습니다");
+}
+
+/// 복사가 아니라 기존 파일의 시각만 바꾸는 요청은 결과를 확인하고 돌아옵니다.
+#[test]
+fn plain_touch_still_waits_for_the_remote() {
+    let f = through();
+    f.backend.slow_requests.store(true, Ordering::SeqCst);
+    std::fs::write(f.root.path().join("old"), b"x").unwrap();
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let h = f.vfs.open(&p("/old")).unwrap();
+    f.vfs.set_mtime(&h, mtime).unwrap();
+    let meta = std::fs::metadata(f.root.path().join("old")).unwrap();
+    assert_eq!(meta.modified().unwrap(), mtime);
 }

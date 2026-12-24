@@ -24,6 +24,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
+async-trait.workspace = true
+bytes.workspace = true
 expandrv-backends.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

@@ -1478,6 +1478,8 @@ dependencies = [
 name = "expandrv-winfsp"
 version = "0.1.16"
 dependencies = [
+ "async-trait",
+ "bytes",
  "expandrv-backends",
  "expandrv-core",
  "expandrv-vfs",

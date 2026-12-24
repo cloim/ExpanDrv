@@ -1,7 +1,12 @@
 //! Local 백엔드를 실제 드라이브 문자로 마운트해 Win32 파일 API로 검증합니다.
 //! WinFsp 런타임이 없으면 건너뜁니다.
 
+use bytes::Bytes;
 use expandrv_backends::local::LocalBackend;
+use expandrv_core::{
+    Backend, Capabilities, Entry, EntryKind, Error, RemotePath, Result, UploadHint, UploadSession,
+    WriteSource,
+};
 use expandrv_vfs::{Vfs, VfsOptions};
 use expandrv_winfsp::{MountOptions, MountedDrive, runtime};
 use std::fs;
@@ -324,4 +329,106 @@ fn remote_change_reaches_directory_watchers() {
         .collect();
     assert_eq!(names, ["from-remote.txt"]);
     drop(drive);
+}
+
+/// 용량이 가득 차 업로드를 확정하지 못하는 원격
+struct FullBackend(LocalBackend);
+
+struct FullUpload;
+
+#[async_trait::async_trait]
+impl UploadSession for FullUpload {
+    async fn write(&mut self, _offset: u64, _data: Bytes) -> Result<()> {
+        Ok(())
+    }
+    async fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+    async fn finish(self: Box<Self>) -> Result<Option<Entry>> {
+        Err(Error::StorageFull)
+    }
+    async fn abort(self: Box<Self>) {}
+}
+
+#[async_trait::async_trait]
+impl Backend for FullBackend {
+    fn kind(&self) -> &'static str {
+        "full"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            slow_requests: true,
+            ..self.0.capabilities()
+        }
+    }
+    async fn stat(&self, path: &RemotePath) -> Result<Entry> {
+        self.0.stat(path).await
+    }
+    async fn list(&self, path: &RemotePath) -> Result<Vec<Entry>> {
+        self.0.list(path).await
+    }
+    async fn read_range(&self, path: &RemotePath, offset: u64, len: u64) -> Result<Bytes> {
+        self.0.read_range(path, offset, len).await
+    }
+    async fn put(&self, _path: &RemotePath, _source: WriteSource) -> Result<Option<Entry>> {
+        Err(Error::StorageFull)
+    }
+    async fn begin_upload(
+        &self,
+        _path: &RemotePath,
+        _hint: UploadHint,
+    ) -> Result<Box<dyn UploadSession>> {
+        Ok(Box::new(FullUpload))
+    }
+    async fn mkdir(&self, path: &RemotePath) -> Result<Entry> {
+        self.0.mkdir(path).await
+    }
+    async fn rename(&self, from: &RemotePath, to: &RemotePath, replace: bool) -> Result<()> {
+        self.0.rename(from, to, replace).await
+    }
+    async fn delete(&self, path: &RemotePath, kind: EntryKind) -> Result<()> {
+        self.0.delete(path, kind).await
+    }
+}
+
+/// 업로드 실패는 Windows 복사의 실패로 돌아와야 합니다. 성공으로 끝나면 이동할 때 원본이 지워집니다.
+/// Windows는 시각 설정과 닫기의 오류를 무시하므로 마지막 쓰기 안에서 확정해야 합니다.
+#[test]
+fn copy_fails_when_the_upload_fails() {
+    if runtime::runtime_dll().is_none() {
+        eprintln!("WinFsp 런타임 미설치: 건너뜀");
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let source = staging.path().join("source.bin");
+    fs::write(&source, vec![7u8; 16 * 1024]).unwrap();
+    for network_share in [None, Some("ExpanDrvFullTest".to_owned())] {
+        let vfs = Arc::new(
+            Vfs::new(
+                Arc::new(FullBackend(LocalBackend::new(root.path()).unwrap())),
+                rt.handle().clone(),
+                VfsOptions::new(staging.path().join("stage")),
+            )
+            .unwrap(),
+        );
+        let mount_point = free_drive();
+        let drive = MountedDrive::mount(
+            vfs.clone(),
+            &MountOptions {
+                mount_point: mount_point.clone(),
+                label: "ExpanDrvFull".into(),
+                file_info_timeout_ms: 1000,
+                serial: 4,
+                network_share,
+            },
+        )
+        .unwrap();
+        let copied = fs::copy(&source, format!("{mount_point}\\copy.bin"));
+        assert!(copied.is_err(), "복사가 성공으로 끝났습니다: {copied:?}");
+        drop(drive);
+        vfs.shutdown();
+    }
 }
