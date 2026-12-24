@@ -2554,3 +2554,49 @@ fn plain_touch_still_waits_for_the_remote() {
     let meta = std::fs::metadata(f.root.path().join("old")).unwrap();
     assert_eq!(meta.modified().unwrap(), mtime);
 }
+
+/// 요청이 느린 원격의 백그라운드 모드 픽스처
+fn slow_back() -> Fixture {
+    let f = journaled();
+    f.backend.slow_requests.store(true, Ordering::SeqCst);
+    f
+}
+
+/// 작은 파일을 이름 순서로 이어 읽으면 다음 파일을 미리 받습니다. 하나만 열거나 순서 없이 열면 받지 않습니다.
+#[test]
+fn small_files_read_in_order_are_fetched_ahead() {
+    let read = |f: &Fixture, name: &str| {
+        let h = f.vfs.open(&p(name)).unwrap();
+        let mut buf = vec![0; 64 * 1024];
+        let n = f.vfs.read(&h, 0, &mut buf).unwrap();
+        f.vfs.cleanup(&h, false).unwrap();
+        f.vfs.close(&h);
+        buf.truncate(n);
+        buf
+    };
+    let f = slow_back();
+    let content = |i: usize| vec![i as u8 + 1; 1000 + i];
+    for i in 0..10 {
+        std::fs::write(f.root.path().join(format!("f{i}")), content(i)).unwrap();
+    }
+    std::fs::write(f.root.path().join("f4"), vec![9; (1 << 20) + 1]).unwrap();
+    f.vfs.list(&RemotePath::root()).unwrap();
+    let reads = || f.backend.reads.load(Ordering::SeqCst);
+
+    assert_eq!(read(&f, "/f9"), content(9));
+    assert_eq!(read(&f, "/f0"), content(0));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(reads(), 2, "순서대로 읽지 않았는데 미리 받았습니다");
+
+    assert_eq!(read(&f, "/f1"), content(1));
+    std::thread::sleep(Duration::from_millis(200));
+    let fetched = reads();
+    assert!(fetched > 3, "다음 파일을 미리 받지 않았습니다");
+    assert_eq!(read(&f, "/f2"), content(2));
+    assert_eq!(read(&f, "/f3"), content(3));
+
+    // 미리 받은 뒤 원격에서 바뀐 파일은 새 내용을 읽습니다.
+    std::fs::write(f.root.path().join("f5"), b"changed").unwrap();
+    f.vfs.refresh();
+    assert_eq!(read(&f, "/f5"), b"changed");
+}

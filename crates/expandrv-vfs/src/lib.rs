@@ -86,6 +86,14 @@ const PROBE_MAX_READ: usize = 128 * 1024;
 const PROBE_ESCALATE: u64 = 1 << 20;
 /// 파일 끝에서 이 거리 안의 조각 읽기는 파일 끝까지 받습니다.
 const PROBE_TAIL: u64 = 1 << 20;
+/// 요청이 느린 원격에서 한 번에 통째로 받고, 이어 읽을 때 미리 받는 작은 파일의 크기 상한
+const SMALL_FILE: u64 = 1 << 20;
+/// 작은 파일을 이어 읽을 때 미리 받을 다음 파일 수
+const SMALL_AHEAD: usize = 6;
+/// 작은 파일 읽기 사이가 이보다 벌어지면 이어 읽는 것으로 보지 않습니다.
+const SMALL_READ_GAP: Duration = Duration::from_secs(10);
+/// 이어 읽는 동안 만료된 목록을 파일마다 조회하는 대신 다시 받을 폴더의 항목 수 상한
+const RELIST_MAX: usize = 1000;
 /// 조각 캐시 메모리 상한
 const PROBE_CACHE_MAX: usize = 16 << 20;
 
@@ -200,6 +208,8 @@ struct Shared {
     next_confirm: AtomicU64,
     /// 뒤에서 보내는 중인 시각 변경. 같은 파일의 다음 원격 변경은 이 요청이 끝난 뒤에 보냅니다.
     times: Mutex<HashMap<RemotePath, Confirm>>,
+    /// 요청이 느린 원격에서 마지막으로 읽은 작은 파일과 그 시각
+    small_read: Mutex<Option<(RemotePath, Instant)>>,
 }
 
 /// 확정한 파일의 속성 확인. `done`은 확인이 끝나거나 취소되면 닫힙니다.
@@ -675,7 +685,7 @@ impl Shared {
         }
     }
 
-    /// 디스크 캐시, 원격 순서로 블록을 찾고 메모리 캐시에 넣습니다. 원격에서 받은 블록은 디스크에도 둡니다.
+    /// 블록을 받습니다. 선행 읽기는 파일을 이미 닫았으면 받지 않습니다.
     async fn load_block(
         self: &Arc<Self>,
         path: &RemotePath,
@@ -693,6 +703,18 @@ impl Shared {
         {
             return Err(Error::Cancelled);
         }
+        self.load_any_block(path, ver, idx, size, speculative).await
+    }
+
+    /// 디스크 캐시, 원격 순서로 블록을 찾고 메모리 캐시에 넣습니다. 원격에서 받은 블록은 디스크에도 둡니다.
+    async fn load_any_block(
+        self: &Arc<Self>,
+        path: &RemotePath,
+        ver: &str,
+        idx: u64,
+        size: u64,
+        speculative: bool,
+    ) -> Result<Bytes> {
         if let Some(b) = self.disk.as_ref().and_then(|d| d.get(path, ver, idx)) {
             self.blocks.put(path, ver, idx, b.clone());
             return Ok(b);
@@ -1365,6 +1387,65 @@ impl Shared {
         }
     }
 
+    /// 방금 작은 파일들을 읽은 폴더인지 여부
+    fn reading_small_files_in(&self, dir: &RemotePath) -> bool {
+        self.small_read.lock().as_ref().is_some_and(|(path, at)| {
+            at.elapsed() < SMALL_READ_GAP && path.parent().as_ref() == Some(dir)
+        })
+    }
+
+    /// 같은 폴더의 작은 파일을 이름 순서로 이어 읽으면 다음 파일들을 미리 받습니다. 폴더를 복사하는
+    /// 프로그램은 파일을 하나씩 읽으므로, 요청이 느린 원격에서는 파일마다 응답을 기다리게 됩니다.
+    fn prefetch_siblings(self: &Arc<Self>, path: &RemotePath) {
+        let last = self
+            .small_read
+            .lock()
+            .replace((path.clone(), Instant::now()));
+        let Some((last, at)) = last else { return };
+        let Some(dir) = path.parent() else { return };
+        if last == *path || at.elapsed() > SMALL_READ_GAP || last.parent().as_ref() != Some(&dir) {
+            return;
+        }
+        let Some(list) = self.meta.snapshot(&dir) else {
+            return;
+        };
+        let mut files: Vec<&Entry> = list.iter().filter(|e| !e.is_dir()).collect();
+        files.sort_by_cached_key(|e| e.name.to_uppercase());
+        let find = |p: &RemotePath| files.iter().position(|e| Some(e.name.as_str()) == p.name());
+        let (Some(before), Some(now)) = (find(&last), find(path)) else {
+            return;
+        };
+        if now <= before || now - before > SMALL_AHEAD {
+            return;
+        }
+        for e in files[now + 1..].iter().take(SMALL_AHEAD) {
+            let Ok(next) = dir.join(&e.name) else {
+                continue;
+            };
+            let ver = version(e);
+            // 열려 있거나 올리는 중인 파일은 로컬 내용이 우선이므로 건드리지 않습니다.
+            if e.size == 0
+                || e.size > SMALL_FILE.min(self.blocks.block_size())
+                || self.nodes.lock().contains_key(&next)
+                || self.blocks.get(&next, &ver, 0).is_some()
+            {
+                continue;
+            }
+            let (cell, created) = self.blocks.inflight(&next, 0);
+            if !created {
+                continue;
+            }
+            let (s, size) = (self.clone(), e.size);
+            self.spawn_background(async move {
+                cell.get_or_init(|| async {
+                    s.load_any_block(&next, &ver, 0, size, true).await.ok()
+                })
+                .await;
+                s.blocks.finish_inflight(&next, 0);
+            });
+        }
+    }
+
     /// 연속 전송 백엔드용 선행 읽기. 블록을 동시에 요청하면 전송마다 연결을 새로 열고 끊으므로
     /// 파일마다 작업 하나가 블록을 순서대로 받아 백엔드가 같은 전송을 이어 받게 합니다.
     fn prefetch_sequential(
@@ -1707,6 +1788,7 @@ impl Vfs {
             confirms: Mutex::new(HashMap::new()),
             next_confirm: AtomicU64::new(0),
             times: Mutex::new(HashMap::new()),
+            small_read: Mutex::new(None),
             opts,
         });
         // 유휴 블록 정리 작업. VFS가 사라지면 멈춥니다.
@@ -1828,6 +1910,18 @@ impl Vfs {
             Lookup::Found(real, e) => return Ok((real, e)),
             Lookup::Missing => return Err(Error::NotFound),
             Lookup::Unknown => {}
+        }
+        // 작은 파일을 이어 읽는 중에 목록이 만료되면 파일마다 묻지 않고 목록을 한 번 다시 받습니다.
+        if let Some(parent) = path.parent()
+            && s.backend.capabilities().slow_requests
+            && s.reading_small_files_in(&parent)
+            && s.meta
+                .snapshot(&parent)
+                .is_some_and(|l| l.len() <= RELIST_MAX)
+            && self.list(&parent).is_ok()
+            && let Lookup::Found(real, e) = s.meta.lookup(path)
+        {
+            return Ok((real, e));
         }
         let saved_dir = path.parent().and_then(|parent| {
             s.store
@@ -2093,8 +2187,14 @@ impl Vfs {
         let bs = s.blocks.block_size();
         let end = (offset + buf.len() as u64).min(size);
         let mut pos = offset;
+        // 요청이 느린 원격의 작은 파일은 한 번에 통째로 받고, 이어 읽으면 다음 파일도 미리 받습니다.
+        let small = s.backend.capabilities().slow_requests && size <= SMALL_FILE.min(bs);
+        if small && offset == 0 {
+            s.prefetch_siblings(&path);
+        }
         // 짧은 머리, 꼬리 조회는 4MiB 블록 대신 작은 조각만 받아 미리보기와 속성 표시를 빠르게 합니다.
-        let probe = bs >= 2 * PROBE_CHUNK
+        let probe = !small
+            && bs >= 2 * PROBE_CHUNK
             && buf.len() <= PROBE_MAX_READ
             && h.read_pattern.lock().continued(offset) + buf.len() as u64 <= PROBE_ESCALATE;
         tracing::trace!(%path, offset, len = buf.len(), probe, "읽기 요청");
